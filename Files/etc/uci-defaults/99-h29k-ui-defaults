@@ -1,0 +1,16 @@
+#!/bin/sh
+
+# Set Argon as default LuCI theme and Chinese UI language
+uci -q batch <<-EOF
+	set luci.main.mediaurlbase='/luci-static/argon'
+	set luci.main.lang='zh_cn'
+	commit luci
+EOF
+
+# Enable irqbalance by default for RK3528 4-core + USB3 5G RNDIS throughput
+if [ -f /etc/config/irqbalance ]; then
+	uci -q set irqbalance.irqbalance.enabled='1'
+	uci -q commit irqbalance
+fi
+
+exit 0

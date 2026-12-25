@@ -1,0 +1,89 @@
+[
+  {
+    "查询模组型号与固件版本 (FM350-GL-00 F27) > ATI": "ATI"
+  },
+  {
+    "查询服务小区与邻区信号/频段/PCI > AT+GTCCINFO?": "AT+GTCCINFO?"
+  },
+  {
+    "查询载波聚合 (CA) 小区信息 > AT+GTCAINFO?": "AT+GTCAINFO?"
+  },
+  {
+    "查询 5G 注册状态 > AT+C5GREG?": "AT+C5GREG?"
+  },
+  {
+    "查询当前网络制式 > AT+PSRAT?": "AT+PSRAT?"
+  },
+  {
+    "查询当前分配 IPv4/IPv6 (PDP 0) > AT+CGPADDR=0": "AT+CGPADDR=0"
+  },
+  {
+    "查询当前锁网与锁频状态 > AT+GTACT?": "AT+GTACT?"
+  },
+  {
+    "仅 5G (SA/NSA) > AT+GTACT=14": "AT+GTACT=14"
+  },
+  {
+    "4G + 5G 混合模式 > AT+GTACT=17": "AT+GTACT=17"
+  },
+  {
+    "仅 4G (LTE) > AT+GTACT=2": "AT+GTACT=2"
+  },
+  {
+    "恢复全网自动搜索 > AT+GTACT=20": "AT+GTACT=20"
+  },
+  {
+    "手动设置接入点 (PDP 0) > AT+CGDCONT=0,\"IPV4V6\",\"APN\"": "AT+CGDCONT=0,\"IPV4V6\",\"在此设置APN\""
+  },
+  {
+    "手动激活拨号 (PDP 0) > AT+CGACT=1,0": "AT+CGACT=1,0"
+  },
+  {
+    "停止拨号 (PDP 0) > AT+CGACT=0,0": "AT+CGACT=0,0"
+  },
+  {
+    "查询当前 USB 端口模式 > AT+GTUSBMODE?": "AT+GTUSBMODE?"
+  },
+  {
+    "RNDIS 拨号模式（41 推荐） > AT+GTUSBMODE=41": "AT+GTUSBMODE=41"
+  },
+  {
+    "RNDIS 拨号模式（40） > AT+GTUSBMODE=40": "AT+GTUSBMODE=40"
+  },
+  {
+    "设置当前使用 SIM 卡 1 > AT+GTDUALSIM=0": "AT+GTDUALSIM=0"
+  },
+  {
+    "设置当前使用 SIM 卡 2 > AT+GTDUALSIM=1": "AT+GTDUALSIM=1"
+  },
+  {
+    "查询模组当前温度 > AT+GTSENRDTEMP=0": "AT+GTSENRDTEMP=0"
+  },
+  {
+    "查询温控状态 > AT+GTTHERMAL?": "AT+GTTHERMAL?"
+  },
+  {
+    "解除温控降频 > AT+GTTHERMAL=0": "AT+GTTHERMAL=0"
+  },
+  {
+    "解锁 FCC 限制 > AT+GTFCCLOCKMODE=0": "AT+GTFCCLOCKMODE=0"
+  },
+  {
+    "解除 eSIM 锁定 > AT+GTESIMCFG=0,0,0": "AT+GTESIMCFG=0,0,0"
+  },
+  {
+    "查询模组 IMEI > AT+GTSN=0,7": "AT+GTSN=0,7"
+  },
+  {
+    "更改模组 IMEI > AT+GTSN=1,7,\"IMEI\"": "AT+GTSN=1,7,\"在此设置IMEI\""
+  },
+  {
+    "进入飞行模式（断网重注） > AT+CFUN=0": "AT+CFUN=0"
+  },
+  {
+    "退出飞行模式（恢复射频） > AT+CFUN=1": "AT+CFUN=1"
+  },
+  {
+    "软重启模组 > AT+CFUN=15": "AT+CFUN=15"
+  }
+]

@@ -1,0 +1,14 @@
+#!/bin/sh
+
+# Disable USB autosuspend for Fibocom FM350-GL (MediaTek 0e8d:7126 / 0e8d:7127)
+# Prevents random USB 3.0 disconnects or throughput stalls under idle/burst load.
+[ "$ACTION" = "add" ] || [ "$ACTION" = "bind" ] || exit 0
+
+case "$PRODUCT" in
+	e8d/7126/*|0e8d/7126/*|e8d/7127/*|0e8d/7127/*)
+		if [ -n "$DEVPATH" ] && [ -e "/sys${DEVPATH}/power/control" ]; then
+			echo on > "/sys${DEVPATH}/power/control" 2>/dev/null
+			echo -1 > "/sys${DEVPATH}/power/autosuspend_delay_ms" 2>/dev/null
+		fi
+		;;
+esac

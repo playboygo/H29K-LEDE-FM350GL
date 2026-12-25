@@ -1,0 +1,160 @@
+#!/bin/bash
+# OpenWrt / LEDE DIY script part 2 (After Update & Install feeds)
+# Target: HinLink H29K (RK3528) + Fibocom FM350-GL-00 (F27)
+set -e
+
+REPO_ROOT="${1:-$GITHUB_WORKSPACE}"
+[ -d "$REPO_ROOT/Files" ] || REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+echo "=== [1/8] 基础系统配置（主机名 / 时区 / NTP / Shell / 版本信息） ==="
+sed -i 's/LEDE/H29K/g' package/base-files/files/bin/config_generate
+
+sed -i "s/timezone='.*'/timezone='CST-8'/g" package/base-files/files/bin/config_generate
+if ! grep -q "zonename=" package/base-files/files/bin/config_generate; then
+	sed -i "/timezone='CST-8'/a \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ set system.@system[-1].zonename='Asia/Shanghai'" package/base-files/files/bin/config_generate
+else
+	sed -i "s/zonename='.*'/zonename='Asia\/Shanghai'/g" package/base-files/files/bin/config_generate
+fi
+
+sed -i 's/0.openwrt.pool.ntp.org/ntp.tencent.com/g' package/base-files/files/bin/config_generate
+sed -i 's/1.openwrt.pool.ntp.org/ntp1.aliyun.com/g' package/base-files/files/bin/config_generate
+sed -i 's/2.openwrt.pool.ntp.org/ntp.ntsc.ac.cn/g' package/base-files/files/bin/config_generate
+sed -i 's/3.openwrt.pool.ntp.org/cn.ntp.org.cn/g' package/base-files/files/bin/config_generate
+
+sed -i 's/\/bin\/ash/\/bin\/bash/g' package/base-files/files/etc/passwd
+
+BUILD_DATE="$(TZ=UTC-8 date +'%y.%m.%d')"
+BUILD_TIME="$(TZ=UTC-8 date '+%Y-%m-%d %H:%M')"
+sed -i "s|DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION=\"LEDE R${BUILD_DATE} H29K-FM350GL (build ${BUILD_TIME})\"|g" package/base-files/files/etc/openwrt_release
+sed -i "s|OPENWRT_RELEASE=.*|OPENWRT_RELEASE=\"LEDE R${BUILD_DATE} H29K-FM350GL (build ${BUILD_TIME})\"|g" package/base-files/files/usr/lib/os-release
+
+if [ -f package/lean/autocore/files/arm/index.htm ] && ! grep -q "Compile update" package/lean/autocore/files/arm/index.htm; then
+	sed -i '/CPU usage/a\                <tr><td width="33%"><%:Compile update%></td><td><a target="_blank" href="https://github.com/playboygo/H29K-LEDE-FM350GL/releases">👇查看</a></td></tr>' package/lean/autocore/files/arm/index.htm
+fi
+
+echo "=== [2/8] 适配新版 mac80211.sh 默认 Wi-Fi（H29K / 11235813） ==="
+MAC80211_SH="package/kernel/mac80211/files/lib/wifi/mac80211.sh"
+if grep -q '\[ -n "\$ssid" \] || ssid="LEDE"' "$MAC80211_SH"; then
+	sed -i 's|\[ -n "\$ssid" \] || ssid="LEDE"|[ -n "$ssid" ] || ssid="H29K"\n\t[ -n "$key" ] || key="11235813"|' "$MAC80211_SH"
+	sed -i 's|\[ -n "\$encryption" \] || encryption="none"|[ -n "$encryption" ] || encryption="psk2"|' "$MAC80211_SH"
+else
+	sed -i 's/set wireless.default_radio${devidx}.ssid=LEDE/set wireless.default_radio${devidx}.ssid=H29K/g' "$MAC80211_SH"
+	sed -i 's/set wireless.default_radio${devidx}.encryption=none/set wireless.default_radio${devidx}.encryption=psk2/' "$MAC80211_SH"
+	sed -i '/set wireless.default_radio${devidx}.encryption=psk2/a \\t\tset wireless.default_radio${devidx}.key=11235813' "$MAC80211_SH"
+fi
+
+echo "=== [3/8] 安装 FM350-GL 防休眠 / RPS 分流 / Argon 默认主题脚本 ==="
+mkdir -p package/base-files/files/etc/hotplug.d/usb \
+         package/base-files/files/etc/hotplug.d/net \
+         package/base-files/files/etc/uci-defaults
+
+cp -f "$REPO_ROOT/Files/etc/hotplug.d/usb/20-fm350gl-optimize" package/base-files/files/etc/hotplug.d/usb/
+cp -f "$REPO_ROOT/Files/etc/hotplug.d/net/45-fm350gl-rps" package/base-files/files/etc/hotplug.d/net/
+cp -f "$REPO_ROOT/Files/etc/uci-defaults/99-h29k-ui-defaults" package/base-files/files/etc/uci-defaults/
+chmod +x package/base-files/files/etc/hotplug.d/usb/20-fm350gl-optimize \
+         package/base-files/files/etc/hotplug.d/net/45-fm350gl-rps \
+         package/base-files/files/etc/uci-defaults/99-h29k-ui-defaults
+
+echo "=== [4/8] 写入 5G BBR / 缓冲区 sysctl 与开机 rc.local 兜底 ==="
+if ! grep -q "FM350-GL 5G" package/base-files/files/etc/sysctl.conf; then
+cat <<'EOF' >> package/base-files/files/etc/sysctl.conf
+net.netfilter.nf_conntrack_max=65535
+
+# FM350-GL 5G high-throughput & BBR tuning
+net.core.default_qdisc=fq_codel
+net.ipv4.tcp_congestion_control=bbr
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.ipv4.tcp_rmem=4096 87380 16777216
+net.ipv4.tcp_wmem=4096 65536 16777216
+net.core.netdev_max_backlog=8192
+net.ipv4.tcp_fastopen=3
+EOF
+fi
+
+if ! grep -q "0e8d" package/base-files/files/etc/rc.local; then
+cat <<'EOF' > package/base-files/files/etc/rc.local
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+# Ensure Fibocom FM350-GL (0e8d:7126 / 0e8d:7127) never enters USB autosuspend
+for dev in /sys/bus/usb/devices/*; do
+	[ -r "$dev/idVendor" ] && [ -r "$dev/idProduct" ] || continue
+	vid=$(cat "$dev/idVendor" 2>/dev/null)
+	pid=$(cat "$dev/idProduct" 2>/dev/null)
+	if [ "$vid" = "0e8d" ] && { [ "$pid" = "7126" ] || [ "$pid" = "7127" ]; }; then
+		echo on > "$dev/power/control" 2>/dev/null
+		echo -1 > "$dev/power/autosuspend_delay_ms" 2>/dev/null
+	fi
+done
+
+# Ensure 4-core RPS is active for 5G USB/WWAN interfaces present at boot
+echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null
+for iface in /sys/class/net/usb* /sys/class/net/wwan* /sys/class/net/eth*; do
+	[ -d "$iface/queues" ] || continue
+	for q in "$iface"/queues/rx-*/rps_cpus; do
+		[ -e "$q" ] && echo f > "$q" 2>/dev/null
+	done
+	for q in "$iface"/queues/rx-*/rps_flow_cnt; do
+		[ -e "$q" ] && echo 4096 > "$q" 2>/dev/null
+	done
+done
+
+exit 0
+EOF
+fi
+
+echo "=== [5/8] 修复 H29K 四核 SMP 中断绑核（eth0->CPU2, xhci-hcd->CPU3） ==="
+SMP_SCRIPT="target/linux/rockchip/armv8/base-files/etc/hotplug.d/net/40-net-smp-affinity"
+if [ -f "$SMP_SCRIPT" ] && ! grep -q "hinlink,opc-h29k" "$SMP_SCRIPT"; then
+	sed -i '/widora,mangopi-m28c)/i\hinlink,opc-h29k)\n\tset_interface_core 4 "eth0"\n\tset_interface_core 8 "usb0" "xhci-hcd:usb[0-9]+"\n\t;;' "$SMP_SCRIPT"
+fi
+
+echo "=== [6/8] 优化 QModem 默认配置与 FM350-GL-00 (F27) UI / TTL 兼容 ==="
+QMODEM_CFG="feeds/qmodem/application/qmodem/files/etc/config/qmodem"
+if [ -f "$QMODEM_CFG" ]; then
+	sed -i "s/option try_preset_pcie \"1\"/option try_preset_pcie \"0\"/" "$QMODEM_CFG"
+	sed -i "s/option enable_pcie_scan '1'/option enable_pcie_scan '0'/" "$QMODEM_CFG"
+	sed -i "s/option hotplug_add_delay '8'/option hotplug_add_delay '6'/" "$QMODEM_CFG"
+fi
+
+# Decouple luci-app-qmodem-ttl from legacy Lua luci-app-qmodem so it works with luci-app-qmodem-next
+TTL_MK="feeds/qmodem/luci/luci-app-qmodem-ttl/Makefile"
+if [ -f "$TTL_MK" ]; then
+	sed -i 's/^LUCI_DEPENDS:=+luci-app-qmodem$/LUCI_DEPENDS:=+qmodem +luci-compat +iptables-mod-ipopt/' "$TTL_MK"
+	rm -rf tmp/.packageinfo tmp/info/.packageinfo-feeds_qmodem*
+fi
+
+# Patch fibocom.mediatek quick AT presets in at_commands_zh.json for FM350-GL-00 (F27, PDP=0)
+AT_ZH="feeds/qmodem/application/qmodem/files/usr/share/qmodem/at_commands_zh.json"
+if [ -f "$AT_ZH" ] && [ -f "$REPO_ROOT/Files/qmodem/fm350gl_at_commands_zh.json" ]; then
+	jq --slurpfile fm350 "$REPO_ROOT/Files/qmodem/fm350gl_at_commands_zh.json" \
+		'.fibocom.mediatek = $fm350[0]' "$AT_ZH" > "${AT_ZH}.tmp" && mv "${AT_ZH}.tmp" "$AT_ZH"
+fi
+
+echo "=== [7/8] 注入 QModem Next Argon 主题样式优化 ==="
+QMODEM_CSS="feeds/qmodem/luci/luci-app-qmodem-next/htdocs/luci-static/resources/qmodem/qmodem-next.css"
+if [ -f "$QMODEM_CSS" ] && [ -f "$REPO_ROOT/Files/qmodem/qmodem-next-custom.css" ]; then
+	cat "$REPO_ROOT/Files/qmodem/qmodem-next-custom.css" >> "$QMODEM_CSS"
+fi
+
+echo "=== [8/8] 预置 OpenClash ARM64 Mihomo (clash_meta) 核心 ==="
+OC_CORE_DIR="feeds/luci/applications/luci-app-openclash/root/etc/openclash/core"
+if [ -d "feeds/luci/applications/luci-app-openclash/root/etc/openclash" ]; then
+	mkdir -p "$OC_CORE_DIR"
+	CORE_URL=$(curl -sL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+		| jq -r '.assets[] | select(.name | test("^mihomo-linux-arm64-v.*\\.gz$")) | .browser_download_url' \
+		| grep -v 'compatible\|go12' | head -n 1)
+	if [ -n "$CORE_URL" ]; then
+		echo "Downloading Mihomo ARM64 core: $CORE_URL"
+		curl -sL "$CORE_URL" | gunzip > "$OC_CORE_DIR/clash_meta"
+		chmod 0755 "$OC_CORE_DIR/clash_meta"
+		ls -lh "$OC_CORE_DIR/clash_meta"
+	else
+		echo "WARNING: Failed to resolve Mihomo ARM64 download URL; skipping pre-bundled core."
+	fi
+fi
+
+echo "========================="
+echo " H29K + FM350-GL 专项优化配置完成"
+echo "========================="

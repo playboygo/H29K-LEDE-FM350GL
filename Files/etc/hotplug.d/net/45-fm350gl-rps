@@ -1,0 +1,16 @@
+#!/bin/sh
+
+# Spread 5G USB RNDIS/MBIM & Ethernet softirq processing across all 4 RK3528 cores
+[ "$ACTION" = "add" ] || exit 0
+
+case "$INTERFACE" in
+	usb*|wwan*|eth*)
+		for q in /sys/class/net/"$INTERFACE"/queues/rx-*/rps_cpus; do
+			[ -e "$q" ] && echo f > "$q" 2>/dev/null
+		done
+		for q in /sys/class/net/"$INTERFACE"/queues/rx-*/rps_flow_cnt; do
+			[ -e "$q" ] && echo 4096 > "$q" 2>/dev/null
+		done
+		[ -e /proc/sys/net/core/rps_sock_flow_entries ] && echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null
+		;;
+esac
