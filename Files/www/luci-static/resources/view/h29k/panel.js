@@ -16,6 +16,43 @@ var callResetModem = rpc.declare({
 	expect: {}
 });
 
+var callQosInfo = rpc.declare({
+	object: 'h29k_panel',
+	method: 'qos_info',
+	expect: {}
+});
+
+function fmtAmbr(kbps) {
+	var k = Number(kbps) || 0;
+	if (k <= 0) return '未返回';
+	if (k >= 1000000) return (k / 1000000).toFixed(2).replace(/\.00$/, '') + ' Gbps (' + k + ' kbps)';
+	if (k >= 1000) return (k / 1000).toFixed(0) + ' Mbps';
+	return k + ' kbps';
+}
+
+function describeQci(qci) {
+	var q = String(qci || '').trim();
+	if (!q) return { text: '未获取', cls: '' };
+	var map = {
+		'5': { text: 'QCI / 5QI 5 · IMS 信令', cls: 'is-info' },
+		'6': { text: 'QCI / 5QI 6 · 黄金 VIP 最高优先', cls: 'is-on' },
+		'7': { text: 'QCI / 5QI 7 · 高优先级', cls: 'is-on' },
+		'8': { text: 'QCI / 5QI 8 · 优享 / 中高优先', cls: 'is-info' },
+		'9': { text: 'QCI / 5QI 9 · 普通默认等级', cls: '' }
+	};
+	return map[q] || { text: 'QCI / 5QI ' + q, cls: 'is-info' };
+}
+
+function describeAct(act) {
+	var map = {
+		'7': '4G LTE',
+		'11': '5G NR (SA)',
+		'12': '5G NR (SA)',
+		'13': '5G NSA (EN-DC)'
+	};
+	return map[String(act || '')] || '';
+}
+
 function fmtBytes(bytes) {
 	var b = Number(bytes) || 0;
 	if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
@@ -229,6 +266,49 @@ return view.extend({
 		]);
 	},
 
+	_refreshQos: function(showToast) {
+		var btn = document.getElementById('h29k-qos-btn');
+		if (btn) {
+			btn.disabled = true;
+			btn.textContent = '查询中...';
+		}
+		callQosInfo().then(function(res) {
+			var setText = function(id, val) {
+				var el = document.getElementById(id);
+				if (el) el.textContent = val;
+			};
+			if (!res || !res.ok) {
+				setText('h29k-qci-badge', (res && res.error) ? res.error : '查询失败');
+				if (showToast) ui.addNotification(null, E('p', (res && res.error) || 'QCI/签约信息查询失败'), 'warning');
+				return;
+			}
+			var qInfo = describeQci(res.qci);
+			var qEl = document.getElementById('h29k-qci-badge');
+			if (qEl) {
+				qEl.textContent = qInfo.text;
+				qEl.className = 'h29k-tag ' + qInfo.cls;
+			}
+			setText('h29k-dl-ambr', fmtAmbr(res.dl_ambr_kbps));
+			setText('h29k-ul-ambr', fmtAmbr(res.ul_ambr_kbps));
+			var actStr = describeAct(res.act);
+			var opStr = [res.operator || '未知运营商', actStr].filter(Boolean).join(' · ');
+			setText('h29k-operator', opStr);
+			setText('h29k-apn', (res.apn || '未返回') + (res.cid !== '' ? (' (PDP ' + res.cid + ')') : ''));
+			var rawEl = document.getElementById('h29k-qos-raw');
+			if (rawEl) {
+				rawEl.textContent = [res.raw_qos, res.raw_pdp].filter(Boolean).join('\n') || '无原始报文返回';
+			}
+			if (showToast) ui.addNotification(null, E('p', '已更新 5G QCI 等级与签约速率信息。'), 'info');
+		}).catch(function(err) {
+			if (showToast) ui.addNotification(null, E('p', '查询失败：' + err.message), 'danger');
+		}).finally(function() {
+			if (btn) {
+				btn.disabled = false;
+				btn.textContent = '查询 QCI / 签约信息';
+			}
+		});
+	},
+
 	render: function(data) {
 		var self = this;
 
@@ -372,6 +452,50 @@ return view.extend({
 				])
 			]),
 
+			/* Row 1.5: 5G QCI / 5QI & Subscription AMBR Card */
+			E('div', { 'class': 'h29k-card' }, [
+				E('div', { 'class': 'h29k-card-title' }, [
+					E('span', { 'class': 'h29k-card-title-left' }, [
+						svgIcon('M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z'),
+						'5G QCI / 5QI 优先级与套餐签约速率 (AMBR)'
+					]),
+					E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
+						E('span', { 'id': 'h29k-qci-badge', 'class': 'h29k-tag' }, '读取中...'),
+						E('button', {
+							'id': 'h29k-qos-btn',
+							'class': 'h29k-btn',
+							'style': 'padding:4px 11px;font-size:12px',
+							'click': function() { self._refreshQos(true); }
+						}, '查询 QCI / 签约信息')
+					])
+				]),
+				E('div', { 'class': 'h29k-grid-4' }, [
+					E('div', { 'class': 'h29k-info-row' }, [
+						E('span', { 'class': 'h29k-info-key' }, '签约下行 (DL-AMBR)'),
+						E('span', { 'id': 'h29k-dl-ambr', 'class': 'h29k-info-val', 'style': 'color:var(--h29k-down)' }, '-')
+					]),
+					E('div', { 'class': 'h29k-info-row' }, [
+						E('span', { 'class': 'h29k-info-key' }, '签约上行 (UL-AMBR)'),
+						E('span', { 'id': 'h29k-ul-ambr', 'class': 'h29k-info-val', 'style': 'color:var(--h29k-up)' }, '-')
+					]),
+					E('div', { 'class': 'h29k-info-row' }, [
+						E('span', { 'class': 'h29k-info-key' }, '运营商 / 制式'),
+						E('span', { 'id': 'h29k-operator', 'class': 'h29k-info-val' }, '-')
+					]),
+					E('div', { 'class': 'h29k-info-row' }, [
+						E('span', { 'class': 'h29k-info-key' }, '接入点 (APN / PDP)'),
+						E('span', { 'id': 'h29k-apn', 'class': 'h29k-info-val' }, '-')
+					])
+				]),
+				E('details', { 'style': 'font-size:12px;color:var(--h29k-muted)' }, [
+					E('summary', { 'style': 'cursor:pointer;user-select:none' }, '查看原始 AT 签约报文 (AT+CGEQOSRDP / AT+CGCONTRDP)'),
+					E('pre', {
+						'id': 'h29k-qos-raw',
+						'style': 'margin:8px 0 0;padding:10px 12px;border-radius:10px;background:var(--h29k-subtle);border:1px solid var(--h29k-border);overflow-x:auto;font-size:11.5px;line-height:1.45;color:var(--h29k-ink)'
+					}, '点击“查询 QCI / 签约信息”获取原始报文')
+				])
+			]),
+
 			/* Row 2: 4-Column Telemetry */
 			E('div', { 'class': 'h29k-grid-4' }, [
 				E('div', { 'class': 'h29k-card' }, [
@@ -451,6 +575,7 @@ return view.extend({
 
 		requestAnimationFrame(function() {
 			self._updateDom(data);
+			self._refreshQos(false);
 		});
 
 		poll.add(function() {

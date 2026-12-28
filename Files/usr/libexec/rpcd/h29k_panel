@@ -3,7 +3,7 @@
 
 case "$1" in
 	list)
-		echo '{ "status": {}, "reset_modem": {} }'
+		echo '{ "status": {}, "qos_info": {}, "reset_modem": {} }'
 		;;
 	call)
 		case "$2" in
@@ -145,6 +145,105 @@ case "$1" in
 							ttyd: $svc_ttyd,
 							mwan3: $svc_mwan3
 						}
+					}'
+				;;
+			qos_info)
+				# Locate active AT port from UCI qmodem config, with common FM350-GL fallbacks
+				AT_PORT=$(uci show qmodem 2>/dev/null | awk -F= '/\.at_port=/{gsub(/[\x27"]/, "", $2); print $2; exit}')
+				if [ -z "$AT_PORT" ] || [ ! -e "$AT_PORT" ]; then
+					for p in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1 /dev/ttyUSB0; do
+						[ -e "$p" ] && { AT_PORT="$p"; break; }
+					done
+				fi
+
+				if [ -z "$AT_PORT" ] || [ ! -e "$AT_PORT" ]; then
+					jq -n '{ ok: false, error: "未检测到 FM350-GL AT 串口，请确认模组已连接" }'
+					exit 0
+				fi
+
+				UBUS_FLAG=""
+				pgrep -f "ubus_at_daemon" >/dev/null 2>&1 && UBUS_FLAG="-u"
+
+				run_at() {
+					local cmd="$1"
+					if command -v tom_modem >/dev/null 2>&1; then
+						tom_modem $UBUS_FLAG -d "$AT_PORT" -o a -c "$cmd" -t 2 2>/dev/null
+					fi
+				}
+
+				RAW_QOS=$(run_at "AT+CGEQOSRDP")
+				RAW_PDP=$(run_at "AT+CGCONTRDP")
+				RAW_COPS=$(run_at "AT+COPS?")
+
+				# Parse +CGEQOSRDP lines: prefer non-IMS (QCI != 5) or cid=0
+				QOS_LINE=$(printf '%s\n' "$RAW_QOS" | tr -d '\r' | grep '+CGEQOSRDP:' | awk -F'[:, ]+' '
+					{
+						cid=$2; qci=$3;
+						if (best == "" || (best_qci == 5 && qci != 5) || (cid == 0 && qci != 5)) {
+							best = $0; best_qci = qci;
+						}
+					}
+					END { print best }
+				')
+
+				CID=""
+				QCI=""
+				DL_AMBR=""
+				UL_AMBR=""
+				if [ -n "$QOS_LINE" ]; then
+					VALS=$(echo "$QOS_LINE" | sed 's/.*+CGEQOSRDP:[[:space:]]*//')
+					CID=$(echo "$VALS" | awk -F',' '{gsub(/[[:space:]]/,"",$1); print $1}')
+					QCI=$(echo "$VALS" | awk -F',' '{gsub(/[[:space:]]/,"",$2); print $2}')
+					DL_AMBR=$(echo "$VALS" | awk -F',' '{
+						gsub(/[[:space:]]/,"",$0);
+						if ($7+0 > 0) print $7;
+						else if ($5+0 > 0) print $5;
+						else print 0;
+					}')
+					UL_AMBR=$(echo "$VALS" | awk -F',' '{
+						gsub(/[[:space:]]/,"",$0);
+						if ($8+0 > 0) print $8;
+						else if ($6+0 > 0) print $6;
+						else print 0;
+					}')
+				fi
+
+				# Parse APN from +CGCONTRDP
+				APN=$(printf '%s\n' "$RAW_PDP" | tr -d '\r' | grep '+CGCONTRDP:' | awk -F'"' '
+					NF >= 2 && $2 != "" {
+						if (tolower($2) != "ims") { apn=$2; exit }
+						if (apn == "") apn=$2
+					}
+					END { print apn }
+				')
+
+				# Parse Operator & AcT from +COPS?
+				OPERATOR=$(printf '%s\n' "$RAW_COPS" | tr -d '\r' | grep '+COPS:' | awk -F'"' 'NF >= 2 { print $2; exit }')
+				ACT=$(printf '%s\n' "$RAW_COPS" | tr -d '\r' | grep '+COPS:' | awk -F',' '{ gsub(/[^0-9]/,"",$NF); print $NF; exit }')
+
+				jq -n \
+					--arg at_port "$AT_PORT" \
+					--arg cid "${CID:-}" \
+					--arg qci "${QCI:-}" \
+					--arg dl_ambr "${DL_AMBR:-0}" \
+					--arg ul_ambr "${UL_AMBR:-0}" \
+					--arg apn "${APN:-}" \
+					--arg operator "${OPERATOR:-}" \
+					--arg act "${ACT:-}" \
+					--arg raw_qos "$(printf '%s' "$RAW_QOS" | tr -d '\r')" \
+					--arg raw_pdp "$(printf '%s' "$RAW_PDP" | tr -d '\r')" \
+					'{
+						ok: true,
+						at_port: $at_port,
+						cid: $cid,
+						qci: $qci,
+						dl_ambr_kbps: ($dl_ambr | tonumber? // 0),
+						ul_ambr_kbps: ($ul_ambr | tonumber? // 0),
+						apn: $apn,
+						operator: $operator,
+						act: $act,
+						raw_qos: $raw_qos,
+						raw_pdp: $raw_pdp
 					}'
 				;;
 			reset_modem)

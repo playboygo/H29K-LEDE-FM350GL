@@ -15,6 +15,15 @@
     "查询当前网络制式 > AT+PSRAT?": "AT+PSRAT?"
   },
   {
+    "查询 QCI/5QI 等级与签约速率 (AMBR) > AT+CGEQOSRDP": "AT+CGEQOSRDP"
+  },
+  {
+    "查询当前 APN 与 PDP 签约详情 > AT+CGCONTRDP": "AT+CGCONTRDP"
+  },
+  {
+    "查询 SIM 卡运营商与网络制式 > AT+COPS?": "AT+COPS?"
+  },
+  {
     "查询当前分配 IPv4/IPv6 (PDP 0) > AT+CGPADDR=0": "AT+CGPADDR=0"
   },
   {

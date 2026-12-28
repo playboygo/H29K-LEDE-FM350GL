@@ -3,7 +3,7 @@
 		"description": "Grant access to H29K 5G Cockpit telemetry and modem reset",
 		"read": {
 			"ubus": {
-				"h29k_panel": [ "status" ]
+				"h29k_panel": [ "status", "qos_info" ]
 			}
 		},
 		"write": {
