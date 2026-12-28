@@ -733,11 +733,49 @@ EOF
 					exit 0
 				}
 
-				RAW_QOS=$(run_at_safe "AT+CGEQOSRDP")
 				RAW_PDP=$(run_at_safe "AT+CGCONTRDP")
 				RAW_COPS=$(run_at_safe "AT+COPS?")
 
-				QOS_LINE=$(printf '%s\n' "$RAW_QOS" | tr -d '\r' | grep '+CGEQOSRDP:' | awk -F'[:, ]+' '
+				# Extract active CIDs from +CGCONTRDP (MediaTek/FM350-GL requires explicit <cid> for +CGEQOSRDP)
+				ACTIVE_CIDS=$(printf '%s\n' "$RAW_PDP" | tr -d '\r' | awk -F'[:, ]+' '
+					/\+CGCONTRDP:/ && $2 ~ /^[0-9]+$/ {
+						if (!seen[$2]++) print $2
+					}
+				')
+				[ -n "$ACTIVE_CIDS" ] || ACTIVE_CIDS="0 1 3"
+
+				RAW_QOS=$(run_at_safe "AT+CGEQOSRDP")
+				if ! printf '%s\n' "$RAW_QOS" | grep -q '+CGEQOSRDP:'; then
+					RAW_QOS_ACC=""
+					for _cid in $ACTIVE_CIDS; do
+						_r=$(run_at_safe "AT+CGEQOSRDP=${_cid}")
+						if printf '%s\n' "$_r" | grep -q '+CGEQOSRDP:'; then
+							RAW_QOS_ACC="${RAW_QOS_ACC:+${RAW_QOS_ACC}
+}${_r}"
+						fi
+					done
+					[ -n "$RAW_QOS_ACC" ] && RAW_QOS="$RAW_QOS_ACC"
+				fi
+
+				# Fallback for 5G SA modems reporting via 3GPP TS 27.007 +C5GQOSRDP
+				if ! printf '%s\n' "$RAW_QOS" | grep -Eq '\+(CGEQOSRDP|C5GQOSRDP):'; then
+					_r5=$(run_at_safe "AT+C5GQOSRDP")
+					if printf '%s\n' "$_r5" | grep -q '+C5GQOSRDP:'; then
+						RAW_QOS="$_r5"
+					else
+						RAW_QOS_ACC=""
+						for _cid in $ACTIVE_CIDS; do
+							_r5=$(run_at_safe "AT+C5GQOSRDP=${_cid}")
+							if printf '%s\n' "$_r5" | grep -q '+C5GQOSRDP:'; then
+								RAW_QOS_ACC="${RAW_QOS_ACC:+${RAW_QOS_ACC}
+}${_r5}"
+							fi
+						done
+						[ -n "$RAW_QOS_ACC" ] && RAW_QOS="$RAW_QOS_ACC"
+					fi
+				fi
+
+				QOS_LINE=$(printf '%s\n' "$RAW_QOS" | tr -d '\r' | grep -E '\+(CGEQOSRDP|C5GQOSRDP):' | awk -F'[:, ]+' '
 					{
 						cid=$2; qci=$3;
 						if (best == "" || (best_qci == 5 && qci != 5) || (cid == 0 && qci != 5)) {
@@ -752,21 +790,23 @@ EOF
 				DL_AMBR=""
 				UL_AMBR=""
 				if [ -n "$QOS_LINE" ]; then
-					VALS=$(echo "$QOS_LINE" | sed 's/.*+CGEQOSRDP:[[:space:]]*//')
-					CID=$(echo "$VALS" | awk -F',' '{gsub(/[[:space:]]/,"",$1); print $1}')
-					QCI=$(echo "$VALS" | awk -F',' '{gsub(/[[:space:]]/,"",$2); print $2}')
-					DL_AMBR=$(echo "$VALS" | awk -F',' '{
+					VALS=$(printf '%s' "$QOS_LINE" | sed -E 's/.*\+(CGEQOSRDP|C5GQOSRDP):[[:space:]]*//')
+					CID=$(printf '%s' "$VALS" | awk -F',' '{gsub(/[[:space:]]/,"",$1); print $1}')
+					QCI=$(printf '%s' "$VALS" | awk -F',' '{gsub(/[[:space:]]/,"",$2); print $2}')
+					DL_AMBR=$(printf '%s' "$VALS" | awk -F',' '{
 						gsub(/[[:space:]]/,"",$0);
 						if ($7+0 > 0) print $7;
 						else if ($5+0 > 0) print $5;
 						else print 0;
 					}')
-					UL_AMBR=$(echo "$VALS" | awk -F',' '{
+					UL_AMBR=$(printf '%s' "$VALS" | awk -F',' '{
 						gsub(/[[:space:]]/,"",$0);
 						if ($8+0 > 0) print $8;
 						else if ($6+0 > 0) print $6;
 						else print 0;
 					}')
+				else
+					CID=$(printf '%s\n' "$ACTIVE_CIDS" | head -n1)
 				fi
 
 				APN=$(printf '%s\n' "$RAW_PDP" | tr -d '\r' | grep '+CGCONTRDP:' | awk -F'"' '
