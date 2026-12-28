@@ -211,7 +211,7 @@ sync_leds() {
 
 ensure_tc_modules() {
 	local m
-	for m in sch_cake sch_ingress ifb act_mirred cls_u32; do
+	for m in sch_cake sch_ingress ifb act_mirred cls_matchall; do
 		if ! grep -q "^${m} " /proc/modules 2>/dev/null; then
 			modprobe "$m" 2>/dev/null || true
 		fi
@@ -267,8 +267,8 @@ setup_downlink() {
 			return 1
 		fi
 		ip link set dev "$ifb" up || return 1
-		tc filter add dev "$iface" parent ffff: protocol all prio 10 u32 \
-			match u32 0 0 flowid 1:1 action mirred egress redirect dev "$ifb" || return 1
+		tc filter add dev "$iface" parent ffff: protocol all prio 10 matchall \
+			action mirred egress redirect dev "$ifb" || return 1
 	fi
 	tc qdisc replace dev "$ifb" root cake bandwidth "${2}Kbit" rtt 50ms diffserv4 dual-dsthost nat wash ingress split-gso
 }

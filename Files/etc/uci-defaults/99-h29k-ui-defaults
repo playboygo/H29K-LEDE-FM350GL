@@ -131,7 +131,7 @@ if [ -f /etc/config/smartdns ]; then
 			add smartdns server
 			set smartdns.@server[-1].enabled='1'
 			set smartdns.@server[-1].name='AliDoH'
-			set smartdns.@server[-1].ip='https://dns.alidns.com/dns-query'
+			set smartdns.@server[-1].ip='https://223.5.5.5/dns-query'
 			set smartdns.@server[-1].type='https'
 			add smartdns server
 			set smartdns.@server[-1].enabled='1'

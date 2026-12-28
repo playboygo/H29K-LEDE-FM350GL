@@ -236,9 +236,10 @@ get_rf_info_json() {
 	local force="$1" now mtime age
 	now=$(date +%s 2>/dev/null || echo 0)
 	if [ "$force" != "true" ] && [ -r "$RF_CACHE_FILE" ]; then
-		mtime=$(date -r "$RF_CACHE_FILE" +%s 2>/dev/null || echo 0)
+		mtime=$(stat -c %Y "$RF_CACHE_FILE" 2>/dev/null || echo 0)
+		is_uint "$mtime" || mtime=0
 		age=$((now - mtime))
-		if [ "$age" -ge 0 ] && [ "$age" -lt 15 ]; then
+		if [ "$mtime" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -lt 15 ]; then
 			cat "$RF_CACHE_FILE"
 			return 0
 		fi
