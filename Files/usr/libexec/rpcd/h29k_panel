@@ -71,15 +71,18 @@ case "$1" in
 					WWAN_IPV6=$(ip -6 -o addr show dev "$WWAN_IF" scope global 2>/dev/null | awk '{print $4}' | head -n 1)
 				fi
 
-				# Online clients count (DHCP leases + reachable/stale ARP on br-lan)
+				# Online clients count (reachable/stale ARP on br-lan)
 				CLIENTS=$(ip neigh show dev br-lan 2>/dev/null | awk '$NF ~ /^(REACHABLE|STALE|DELAY)$/ {c++} END {print c+0}')
 
-				# Service running checks
+				# BusyBox-safe process checks via single ps snapshot
+				PS_SNAP=$(ps w 2>/dev/null || ps 2>/dev/null)
 				chk_proc() {
-					pgrep -f "$1" >/dev/null 2>&1 && echo "true" || echo "false"
+					printf '%s\n' "$PS_SNAP" | grep -E "$1" | grep -v grep >/dev/null 2>&1 && echo "true" || echo "false"
 				}
-				SVC_OPENCLASH=$(chk_proc "clash_meta|mihomo|openclash")
+				SVC_OPENCLASH=$(chk_proc "clash_meta|mihomo|/etc/openclash")
 				SVC_LUCKY=$(chk_proc "/usr/bin/lucky|lucky -c")
+				SVC_PGYVPN=$(chk_proc "pgyvpnsvr|pgyvpn_oraysl")
+				SVC_UUGAME=$(chk_proc "uugamebooster")
 				SVC_ZEROTIER=$(chk_proc "zerotier-one")
 				SVC_TAILSCALE=$(chk_proc "tailscaled")
 				SVC_SAMBA=$(chk_proc "smbd")
@@ -110,6 +113,8 @@ case "$1" in
 					--argjson clients "${CLIENTS:-0}" \
 					--argjson svc_openclash "$SVC_OPENCLASH" \
 					--argjson svc_lucky "$SVC_LUCKY" \
+					--argjson svc_pgyvpn "$SVC_PGYVPN" \
+					--argjson svc_uugame "$SVC_UUGAME" \
 					--argjson svc_zerotier "$SVC_ZEROTIER" \
 					--argjson svc_tailscale "$SVC_TAILSCALE" \
 					--argjson svc_samba "$SVC_SAMBA" \
@@ -139,6 +144,8 @@ case "$1" in
 						services: {
 							openclash: $svc_openclash,
 							lucky: $svc_lucky,
+							pgyvpn: $svc_pgyvpn,
+							uugamebooster: $svc_uugame,
 							zerotier: $svc_zerotier,
 							tailscale: $svc_tailscale,
 							samba: $svc_samba,
@@ -148,8 +155,8 @@ case "$1" in
 					}'
 				;;
 			qos_info)
-				# Locate active AT port from UCI qmodem config, with common FM350-GL fallbacks
-				AT_PORT=$(uci show qmodem 2>/dev/null | awk -F= '/\.at_port=/{gsub(/[\x27"]/, "", $2); print $2; exit}')
+				# Locate active AT port from UCI qmodem config (POSIX-safe quote stripping)
+				AT_PORT=$(uci show qmodem 2>/dev/null | awk -F= '/\.at_port=/{print $2; exit}' | tr -d "'\"")
 				if [ -z "$AT_PORT" ] || [ ! -e "$AT_PORT" ]; then
 					for p in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1 /dev/ttyUSB0; do
 						[ -e "$p" ] && { AT_PORT="$p"; break; }
@@ -162,7 +169,7 @@ case "$1" in
 				fi
 
 				UBUS_FLAG=""
-				pgrep -f "ubus_at_daemon" >/dev/null 2>&1 && UBUS_FLAG="-u"
+				(ps w 2>/dev/null || ps 2>/dev/null) | grep -E "ubus_at_daemon|ubus-at-daemon" | grep -v grep >/dev/null 2>&1 && UBUS_FLAG="-u"
 
 				run_at() {
 					local cmd="$1"

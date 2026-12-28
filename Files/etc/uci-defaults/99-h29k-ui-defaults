@@ -32,18 +32,28 @@ if [ -f /etc/config/argon ]; then
 	EOF
 fi
 
-# 2. Enable NAT1 (FullCone NAT) & SYN flood protection by default in fw3
+# 2. Enable native 4-core packet steering (RPS across all 4 cores + RFS)
+# Prevents LEDE S25packet_steering from resetting rps_cpus on interface up/down events
+if [ -f /etc/config/network ]; then
+	uci -q batch <<-EOF
+		set network.@globals[0].packet_steering='2'
+		set network.@globals[0].steering_flows='128'
+		commit network
+	EOF
+fi
+
+# 3. Enable NAT1 (FullCone NAT) & SYN flood protection by default in fw3
 # Note: Software flow_offloading (kmod-ipt-offload) is built-in and toggleable in LuCI Firewall
 #       (kept off by default so OpenClash transparent proxy & SQM are never bypassed)
 if [ -f /etc/config/firewall ]; then
 	uci -q batch <<-EOF
 		set firewall.@defaults[0].fullcone='1'
-		set firewall.@defaults[0].syn_flood='1'
+		set firewall.@defaults[0].synflood_protect='1'
 		commit firewall
 	EOF
 fi
 
-# 3. Enable automatic UPnP + NAT-PMP out of the box (ideal for gaming & P2P, incl. 5G CGNAT)
+# 4. Enable automatic UPnP + NAT-PMP out of the box (ideal for gaming & P2P, incl. 5G CGNAT)
 if [ -f /etc/config/upnpd ]; then
 	uci -q batch <<-EOF
 		set upnpd.config.enabled='1'
@@ -51,6 +61,7 @@ if [ -f /etc/config/upnpd ]; then
 		set upnpd.config.enable_natpmp='1'
 		set upnpd.config.secure_mode='1'
 		set upnpd.config.igdv1='1'
+		set upnpd.config.external_zone='wan'
 		set upnpd.config.ext_allow_private_ipv4='1'
 		commit upnpd
 	EOF
@@ -59,7 +70,26 @@ if [ -x /etc/init.d/miniupnpd ]; then
 	/etc/init.d/miniupnpd enable 2>/dev/null || true
 fi
 
-# 4. Bind H29K physical blue:5g LED (gpio4 RK_PC3) to FM350-GL usb0 netdev link/tx/rx
+# 5. Disable Watchcat auto-reboot by default & set safe domestic probe target (223.5.5.5)
+# Prevents unexpected reboots when 8.8.8.8 is unreachable on domestic 5G or offline setup
+if [ -f /etc/config/watchcat ]; then
+	uci -q batch <<-EOF
+		set watchcat.@watchcat[0].mode='restart_iface'
+		set watchcat.@watchcat[0].pinghosts='223.5.5.5'
+		commit watchcat
+	EOF
+fi
+if [ -x /etc/init.d/watchcat ]; then
+	/etc/init.d/watchcat disable 2>/dev/null || true
+fi
+
+# 6. Disable mwan3 auto-start by default so single-WAN 5G + OpenClash never conflict
+# Users with broadband + 5G dual-WAN can configure and enable it in LuCI anytime
+if [ -x /etc/init.d/mwan3 ]; then
+	/etc/init.d/mwan3 disable 2>/dev/null || true
+fi
+
+# 7. Bind H29K physical blue:5g LED (gpio4 RK_PC3) to FM350-GL usb0 netdev link/tx/rx
 if [ -f /etc/config/system ] && ! uci -q get system.led_h29k_5g >/dev/null 2>&1; then
 	uci -q batch <<-EOF
 		set system.led_h29k_5g=led
@@ -72,6 +102,14 @@ if [ -f /etc/config/system ] && ! uci -q get system.led_h29k_5g >/dev/null 2>&1;
 		add_list system.led_h29k_5g.mode='rx'
 		commit system
 	EOF
+fi
+
+# 8. Preserve H29K-FM350GL firmware branding after 99-default-settings runs
+if [ -f /etc/openwrt_release ]; then
+	sed -i "s|^DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION='LEDE H29K-FM350GL '|" /etc/openwrt_release
+fi
+if [ -f /usr/lib/os-release ]; then
+	sed -i 's|^OPENWRT_RELEASE="LEDE |OPENWRT_RELEASE="LEDE H29K-FM350GL |' /usr/lib/os-release
 fi
 
 exit 0

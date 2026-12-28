@@ -234,7 +234,7 @@ return view.extend({
 		setText('h29k-clients', String(data.clients || 0) + ' 台在线');
 
 		var svcs = data.services || {};
-		['openclash', 'lucky', 'zerotier', 'tailscale', 'samba', 'ttyd', 'mwan3'].forEach(function(key) {
+		['openclash', 'lucky', 'pgyvpn', 'uugamebooster', 'zerotier', 'tailscale', 'samba', 'ttyd', 'mwan3'].forEach(function(key) {
 			var dot = document.getElementById('h29k-svc-' + key);
 			if (dot) dot.className = 'h29k-tag ' + (svcs[key] ? 'is-on' : '');
 		});
@@ -323,16 +323,20 @@ return view.extend({
 		var quickLinks = [
 			{ title: '5G 模组管理', desc: 'QModem · 锁频/信号/短信', url: L.url('admin/modem/qmodem'), ico: 'M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01' },
 			{ title: 'OpenClash', desc: 'Mihomo 核心 · 分流规则', url: L.url('admin/services/openclash'), ico: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5' },
+			{ title: '蒲公英组网', desc: '贝锐 SD-WAN 异地互联', url: L.url('admin/services/pgyvpn'), ico: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM8 12h8M12 8v8' },
+			{ title: '网易 UU 远程开机', desc: 'UU 辅助开机 · 游戏加速', url: L.url('admin/services/uugamebooster'), ico: 'M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10' },
 			{ title: '设备流量统计', desc: 'nlbwmon · 查偷跑流量', url: L.url('admin/services/nlbw'), ico: 'M18 20V10M12 20V4M6 20v-6' },
 			{ title: '月度流量汇总', desc: 'vnStat · 5G 套餐统计', url: L.url('admin/status/vnstat2'), ico: 'M3 3v18h18M7 16l4-4 4 4 5-6' },
 			{ title: 'Lucky 公网工具', desc: 'IPv6 DDNS / 反代 / SSL', url: L.url('admin/services/lucky'), ico: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z' },
 			{ title: 'ZeroTier 组网', desc: '异地内网穿透访问', url: L.url('admin/vpn/zerotier'), ico: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' },
-			{ title: '多线热备 MWAN3', desc: '宽带 + 5G 自动切换', url: L.url('admin/network/mwan'), ico: 'M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5' },
+			{ title: '多线热备 MWAN3', desc: '宽带 + 5G 自动切换', url: L.url('admin/network/mwan3'), ico: 'M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5' },
 			{ title: 'SQM 抗延迟', desc: 'CAKE 智能流控降抖动', url: L.url('admin/network/sqm'), ico: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z' },
-			{ title: '网页终端 ttyd', desc: '浏览器直连 Shell / AT', url: L.url('admin/services/ttyd'), ico: 'M4 17l6-6-6-6M12 19h8' },
+			{ title: '网页终端 ttyd', desc: '浏览器直连 Shell / AT', url: L.url('admin/system/ttyd'), ico: 'M4 17l6-6-6-6M12 19h8' },
 			{ title: '文件管理', desc: '在线浏览与上传配置', url: L.url('admin/system/filebrowser'), ico: 'M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z' },
-			{ title: 'Samba4 轻 NAS', desc: 'U 盘 / TF 卡局域网共享', url: L.url('admin/services/samba4'), ico: 'M2 12h20M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z' },
-			{ title: '断网守护 Watchcat', desc: '掉线自动重拨与自愈', url: L.url('admin/services/watchcat'), ico: 'M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15' }
+			{ title: 'Samba4 轻 NAS', desc: 'U 盘 / TF 卡局域网共享', url: L.url('admin/nas/samba4'), ico: 'M2 12h20M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z' },
+			{ title: 'UPnP 端口映射', desc: '自动 UPnP / NAT-PMP', url: L.url('admin/services/upnp'), ico: 'M8 17l4 4 4-4M12 12v9M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29' },
+			{ title: '断网守护 Watchcat', desc: '掉线自动重拨与自愈', url: L.url('admin/services/watchcat'), ico: 'M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15' },
+			{ title: 'MaoFan 仪表盘', desc: '连接流向图 / STUN NAT', url: L.url('admin/dashboard'), ico: 'M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' }
 		];
 
 		var ns = 'http://www.w3.org/2000/svg';
@@ -551,6 +555,8 @@ return view.extend({
 					E('div', { 'class': 'h29k-tags' }, [
 						E('span', { 'id': 'h29k-svc-openclash', 'class': 'h29k-tag' }, 'OpenClash'),
 						E('span', { 'id': 'h29k-svc-lucky', 'class': 'h29k-tag' }, 'Lucky'),
+						E('span', { 'id': 'h29k-svc-pgyvpn', 'class': 'h29k-tag' }, '蒲公英'),
+						E('span', { 'id': 'h29k-svc-uugamebooster', 'class': 'h29k-tag' }, '网易UU'),
 						E('span', { 'id': 'h29k-svc-zerotier', 'class': 'h29k-tag' }, 'ZeroTier'),
 						E('span', { 'id': 'h29k-svc-tailscale', 'class': 'h29k-tag' }, 'Tailscale'),
 						E('span', { 'id': 'h29k-svc-samba', 'class': 'h29k-tag' }, 'Samba4'),

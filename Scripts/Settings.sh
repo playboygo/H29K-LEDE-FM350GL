@@ -122,14 +122,26 @@ if command -v ethtool >/dev/null 2>&1; then
 	done
 fi
 
+# Safe fallback SMP IRQ pinning for RK3528 (eth0 -> CPU2, xhci-hcd -> CPU3)
+for irq in $(awk -F: '/eth0$/ {gsub(/ /, "", $1); print $1}' /proc/interrupts 2>/dev/null); do
+	[ -w "/proc/irq/$irq/smp_affinity" ] && echo 4 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
+done
+for irq in $(awk -F: '/xhci-hcd:usb[0-9]+$/ {gsub(/ /, "", $1); print $1}' /proc/interrupts 2>/dev/null); do
+	[ -w "/proc/irq/$irq/smp_affinity" ] && echo 8 > "/proc/irq/$irq/smp_affinity" 2>/dev/null
+done
+
 exit 0
 EOF
 fi
 
-echo "=== [5/9] 修复 H29K 四核 SMP 中断绑核与原厂 hinlink,h29k 升级兼容 ==="
+echo "=== [5/9] 修复 H29K 四核 SMP 中断绑核（含空 IRQ 保护与按接口过滤）与原厂 hinlink,h29k 升级兼容 ==="
 SMP_SCRIPT="target/linux/rockchip/armv8/base-files/etc/hotplug.d/net/40-net-smp-affinity"
-if [ -f "$SMP_SCRIPT" ] && ! grep -q "hinlink,opc-h29k" "$SMP_SCRIPT"; then
-	sed -i '/widora,mangopi-m28c)/i\hinlink,opc-h29k)\n\tset_interface_core 4 "eth0"\n\tset_interface_core 8 "usb0" "xhci-hcd:usb[0-9]+"\n\t;;' "$SMP_SCRIPT"
+if [ -f "$SMP_SCRIPT" ]; then
+	# Guard against writing to /proc/irq//smp_affinity when IRQ is not yet registered
+	sed -i 's|^\techo "\${core_mask}" > /proc/irq/\${irq}/smp_affinity$|\t[ -n "${irq}" ] \&\& [ -w "/proc/irq/${irq}/smp_affinity" ] \&\& echo "${core_mask}" > "/proc/irq/${irq}/smp_affinity"|' "$SMP_SCRIPT"
+	# Replace or insert per-interface scoped H29K entry so unrelated interfaces never stall hotplug
+	sed -i '/^hinlink,opc-h29k)/,/^\t;;/d' "$SMP_SCRIPT"
+	sed -i '/widora,mangopi-m28c)/i\hinlink,opc-h29k)\n\tcase "$INTERFACE" in\n\t\teth0) set_interface_core 4 "eth0" ;;\n\t\tusb0) set_interface_core 8 "usb0" "xhci-hcd:usb[0-9]+" ;;\n\tesac\n\t;;' "$SMP_SCRIPT"
 fi
 
 # Add hinlink,h29k to SUPPORTED_DEVICES so sysupgrade from vendor firmware works cleanly
