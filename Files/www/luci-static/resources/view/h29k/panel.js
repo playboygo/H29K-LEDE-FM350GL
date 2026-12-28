@@ -22,6 +22,83 @@ var callQosInfo = rpc.declare({
 	expect: {}
 });
 
+var callRfInfo = rpc.declare({
+	object: 'h29k_panel',
+	method: 'rf_info',
+	params: ['force'],
+	expect: {}
+});
+
+var callEngineStatus = rpc.declare({
+	object: 'h29k_panel',
+	method: 'engine_status',
+	expect: {}
+});
+
+var callHealthCheck = rpc.declare({
+	object: 'h29k_panel',
+	method: 'health_check',
+	expect: {}
+});
+
+var callProbeMtu = rpc.declare({
+	object: 'h29k_panel',
+	method: 'probe_mtu',
+	expect: {}
+});
+
+var callSetScene = rpc.declare({
+	object: 'h29k_panel',
+	method: 'set_scene',
+	params: ['scene'],
+	expect: {}
+});
+
+var callSaveEngine = rpc.declare({
+	object: 'h29k_panel',
+	method: 'save_engine',
+	params: [
+		'fcc_unlock', 'thermal_guard', 'thermal_limit', 'watchdog',
+		'auto_mtu', 'custom_mtu', 'stealth_led', 'dns_accel',
+		'autorate_mode', 'base_dl', 'min_dl', 'max_dl',
+		'base_ul', 'min_ul', 'max_ul', 'max_delta_ms'
+	],
+	expect: {}
+});
+
+var callSetRfLock = rpc.declare({
+	object: 'h29k_panel',
+	method: 'set_rf_lock',
+	params: ['action', 'rat', 'bands', 'cell_rat', 'pci', 'arfcn', 'band', 'scs'],
+	expect: {}
+});
+
+var NR_BANDS = [
+	{ b: '1', label: 'N1', note: '2.1G' },
+	{ b: '3', label: 'N3', note: '1.8G' },
+	{ b: '5', label: 'N5', note: '850M' },
+	{ b: '8', label: 'N8', note: '900M' },
+	{ b: '28', label: 'N28', note: '700M' },
+	{ b: '41', label: 'N41', note: '2.6G' },
+	{ b: '77', label: 'N77', note: '3.7G' },
+	{ b: '78', label: 'N78', note: '3.5G' },
+	{ b: '79', label: 'N79', note: '4.9G' }
+];
+
+var SCENES = [
+	{ id: 'gaming', name: '电竞低延迟', desc: '双向 CAKE · 性能满血', ico: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z' },
+	{ id: 'balanced', name: '智能均衡', desc: '上行 CAKE · 低开销', ico: 'M12 3v18M5 8l7-5 7 5M3 16l4-8 4 8M13 16l4-8 4 8' },
+	{ id: 'turbo', name: '狂暴极速', desc: '关流控直通 · 2.0GHz', ico: 'M12 2c3 4 4 8 4 12l-4 4-4-4c0-4 1-8 4-12zM8 18l-2 4M16 18l2 4' },
+	{ id: 'eco', name: '夜间静默', desc: '关灯免打扰 · 节能调度', ico: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' }
+];
+
+function sceneLabel(id) {
+	for (var i = 0; i < SCENES.length; i++) {
+		if (SCENES[i].id === id) return SCENES[i].name;
+	}
+	return id || '智能均衡';
+}
+
 function fmtAmbr(kbps) {
 	var k = Number(kbps) || 0;
 	if (k <= 0) return '未返回';
@@ -109,13 +186,25 @@ function copyText(text, label) {
 	}
 }
 
+function sigQuality(val, lo, hi) {
+	var n = parseFloat(val);
+	if (isNaN(n)) return { pct: 0, cls: '' };
+	var pct = Math.max(4, Math.min(100, Math.round(((n - lo) / (hi - lo)) * 100)));
+	var cls = pct >= 65 ? 'is-ok' : (pct >= 35 ? 'is-warn' : 'is-danger');
+	return { pct: pct, cls: cls };
+}
+
 return view.extend({
 	_prevSample: null,
 	_rxHist: [],
 	_txHist: [],
+	_lastRf: null,
 
 	load: function() {
-		return callH29kStatus().catch(function() { return {}; });
+		return Promise.all([
+			callH29kStatus().catch(function() { return {}; }),
+			callEngineStatus().catch(function() { return {}; })
+		]);
 	},
 
 	_renderSparkline: function() {
@@ -124,7 +213,7 @@ return view.extend({
 		var maxPts = 30;
 		var rx = this._rxHist;
 		var tx = this._txHist;
-		var peak = 125000; /* 1 Mbps baseline scale */
+		var peak = 125000;
 		for (var i = 0; i < rx.length; i++) {
 			if (rx[i] > peak) peak = rx[i];
 			if (tx[i] > peak) peak = tx[i];
@@ -158,6 +247,17 @@ return view.extend({
 		setD('h29k-rx-area', buildPath(rx, true));
 		setD('h29k-rx-line', buildPath(rx, false));
 		setD('h29k-tx-line', buildPath(tx, false));
+	},
+
+	_updateSceneHighlight: function(sceneId) {
+		SCENES.forEach(function(sc) {
+			var el = document.getElementById('h29k-scene-' + sc.id);
+			if (el) {
+				el.className = 'h29k-scene-card' + (sc.id === sceneId ? ' is-active' : '');
+			}
+		});
+		var badge = document.getElementById('h29k-scene-badge');
+		if (badge) badge.textContent = '模式 · ' + sceneLabel(sceneId);
 	},
 
 	_updateDom: function(data) {
@@ -195,16 +295,35 @@ return view.extend({
 			badge.appendChild(document.createTextNode(online ? ('5G 在线 · ' + (data.wwan_if || 'usb0')) : '5G 未拨号'));
 		}
 
+		if (data.scene) this._updateSceneHighlight(data.scene);
+
+		var cpuFreq = Number(data.cpu_freq_mhz) || 0;
+		setText('h29k-cpu-badge', 'CPU ' + (cpuFreq > 0 ? cpuFreq + ' MHz' : '-') + ' · ' + (data.cpu_gov || '-'));
+
 		setText('h29k-rx-speed', fmtSpeed(rxSpeed));
 		setText('h29k-tx-speed', fmtSpeed(txSpeed));
 		setText('h29k-ipv4', data.wwan_ipv4 || '未获取');
 		setText('h29k-ipv6', data.wwan_ipv6 ? data.wwan_ipv6.replace(/\/\d+$/, '') : '未获取');
 		setText('h29k-total-traffic', '↓ ' + fmtBytes(curRx) + '  ·  ↑ ' + fmtBytes(curTx));
 
+		/* Adaptive CAKE & MTU telemetry strip */
+		var arMode = data.autorate_mode || 'ul_only';
+		var curDlM = Math.round((Number(data.cur_dl_kbps) || 0) / 1000);
+		var curUlM = Math.round((Number(data.cur_ul_kbps) || 0) / 1000);
+		var cakeTxt = 'CAKE：直通关闭';
+		if (arMode === 'ul_only') cakeTxt = 'CAKE：下行直通 / 上行 ' + (curUlM > 0 ? curUlM + ' Mbps' : '自适应');
+		else if (arMode === 'both') cakeTxt = 'CAKE：双向 ' + (curDlM > 0 ? curDlM : '-') + ' / ' + (curUlM > 0 ? curUlM : '-') + ' Mbps';
+		setText('h29k-cake-status', cakeTxt);
+		var baseRtt = parseFloat(data.base_rtt_ms) || 0;
+		var deltaRtt = parseFloat(data.delta_rtt_ms) || 0;
+		setText('h29k-rtt-status', baseRtt > 0 ? ('基线 ' + baseRtt.toFixed(1) + 'ms · Δ' + deltaRtt.toFixed(1) + 'ms') : '空闲省流 (0 ping)');
+		setText('h29k-mtu-status', 'MTU ' + ((Number(data.wwan_mtu) > 0) ? data.wwan_mtu : '-'));
+
+		/* RK3528 + FM350-GL dual thermal */
 		var tempNum = parseFloat(data.temp_c) || 0;
 		var tempEl = document.getElementById('h29k-temp');
 		if (tempEl) {
-			tempEl.textContent = tempNum.toFixed(1) + ' °C';
+			tempEl.textContent = tempNum.toFixed(1) + ' °C' + (data.thermal_throttled ? ' (温控保护)' : '');
 			tempEl.className = 'h29k-big-num ' + (tempNum >= 75 ? 'is-danger' : (tempNum >= 60 ? 'is-warn' : 'is-ok'));
 		}
 		var tempBar = document.getElementById('h29k-temp-bar');
@@ -212,6 +331,7 @@ return view.extend({
 			tempBar.style.width = Math.min(100, Math.max(8, Math.round(tempNum))) + '%';
 			tempBar.className = 'h29k-bar-fill ' + (tempNum >= 75 ? 'is-danger' : (tempNum >= 60 ? 'is-warn' : ''));
 		}
+		setText('h29k-modem-temp-inline', data.modem_temp_c ? (data.modem_temp_c + ' °C') : '待读取');
 		setText('h29k-load', data.load || '-');
 		setText('h29k-uptime', fmtUptime(data.uptime));
 
@@ -229,15 +349,295 @@ return view.extend({
 		setText('h29k-ext-storage', (data.ext_storage_count || 0) > 0 ? ('已挂载 ' + data.ext_storage_count + ' 个外接盘') : '未插入 U 盘 / TF 卡');
 
 		setText('h29k-modem-usb', data.modem_usb && data.modem_usb !== 'offline' ? ('FM350-GL (' + data.modem_usb + ')') : '未检测到模组');
-		setText('h29k-modem-pwr', data.modem_power === 'on' ? '防休眠锁定 (ON)' : (data.modem_power || '未知'));
-		setText('h29k-led-5g', Number(data.led_5g) > 0 ? '蓝灯点亮 (联动 usb0)' : '待机 / 闪烁');
+		setText('h29k-modem-pwr', (data.modem_power === 'on' ? '防休眠(ON)' : (data.modem_power || '未知')) + (data.fcc_unlocked ? ' · FCC已解' : ''));
+		setText('h29k-led-5g', Number(data.led_5g) > 0 ? '蓝灯点亮 (联动 usb0)' : '待机 / 静默');
 		setText('h29k-clients', String(data.clients || 0) + ' 台在线');
 
+		var healCnt = Number(data.heal_count) || 0;
+		setText('h29k-heal-badge', healCnt > 0 ? ('已自愈 ' + healCnt + ' 次 · ' + (data.last_heal_action || '')) : '守护正常 · 0 次异常');
+
 		var svcs = data.services || {};
-		['openclash', 'lucky', 'pgyvpn', 'uugamebooster', 'zerotier', 'tailscale', 'samba', 'ttyd', 'mwan3'].forEach(function(key) {
+		['guardian', 'smartdns', 'openclash', 'lucky', 'pgyvpn', 'uugamebooster', 'zerotier', 'tailscale', 'samba', 'ttyd', 'mwan3'].forEach(function(key) {
 			var dot = document.getElementById('h29k-svc-' + key);
 			if (dot) dot.className = 'h29k-tag ' + (svcs[key] ? 'is-on' : '');
 		});
+	},
+
+	_populateEngineForm: function(eng) {
+		var cfg = (eng && eng.config) || {};
+		var setChk = function(id, v) {
+			var el = document.getElementById(id);
+			if (el) el.checked = (String(v) === '1');
+		};
+		var setVal = function(id, v) {
+			var el = document.getElementById(id);
+			if (el && v !== undefined && v !== null) el.value = String(v);
+		};
+		setChk('h29k-cfg-fcc', cfg.fcc_unlock !== undefined ? cfg.fcc_unlock : '1');
+		setChk('h29k-cfg-thermal', cfg.thermal_guard !== undefined ? cfg.thermal_guard : '1');
+		setChk('h29k-cfg-watchdog', cfg.watchdog !== undefined ? cfg.watchdog : '1');
+		setChk('h29k-cfg-automtu', cfg.auto_mtu !== undefined ? cfg.auto_mtu : '1');
+		setChk('h29k-cfg-stealth', cfg.stealth_led !== undefined ? cfg.stealth_led : '0');
+		setChk('h29k-cfg-dns', cfg.dns_accel !== undefined ? cfg.dns_accel : '1');
+
+		setVal('h29k-cfg-tlimit', cfg.thermal_limit || '78');
+		setVal('h29k-cfg-custom-mtu', cfg.custom_mtu || '0');
+		setVal('h29k-cfg-armode', cfg.autorate_mode || 'ul_only');
+		setVal('h29k-cfg-basedl', Math.round((Number(cfg.base_dl) || 350000) / 1000));
+		setVal('h29k-cfg-mindl', Math.round((Number(cfg.min_dl) || 60000) / 1000));
+		setVal('h29k-cfg-maxdl', Math.round((Number(cfg.max_dl) || 900000) / 1000));
+		setVal('h29k-cfg-baseul', Math.round((Number(cfg.base_ul) || 60000) / 1000));
+		setVal('h29k-cfg-minul', Math.round((Number(cfg.min_ul) || 10000) / 1000));
+		setVal('h29k-cfg-maxul', Math.round((Number(cfg.max_ul) || 200000) / 1000));
+		setVal('h29k-cfg-delta', cfg.max_delta_ms || '35');
+		if (cfg.scene) this._updateSceneHighlight(cfg.scene);
+	},
+
+	_saveEngineConfig: function() {
+		var self = this;
+		var btn = document.getElementById('h29k-save-eng-btn');
+		var getChk = function(id) { var e = document.getElementById(id); return (e && e.checked) ? '1' : '0'; };
+		var getVal = function(id, def) { var e = document.getElementById(id); return (e && e.value !== '') ? String(e.value) : def; };
+		var toKbps = function(id, defMbps) {
+			var m = parseInt(getVal(id, String(defMbps)), 10);
+			if (isNaN(m) || m < 1) m = defMbps;
+			return String(m * 1000);
+		};
+
+		if (btn) { btn.disabled = true; btn.textContent = '应用中...'; }
+		callSaveEngine(
+			getChk('h29k-cfg-fcc'),
+			getChk('h29k-cfg-thermal'),
+			getVal('h29k-cfg-tlimit', '78'),
+			getChk('h29k-cfg-watchdog'),
+			getChk('h29k-cfg-automtu'),
+			getVal('h29k-cfg-custom-mtu', '0'),
+			getChk('h29k-cfg-stealth'),
+			getChk('h29k-cfg-dns'),
+			getVal('h29k-cfg-armode', 'ul_only'),
+			toKbps('h29k-cfg-basedl', 350),
+			toKbps('h29k-cfg-mindl', 60),
+			toKbps('h29k-cfg-maxdl', 900),
+			toKbps('h29k-cfg-baseul', 60),
+			toKbps('h29k-cfg-minul', 10),
+			toKbps('h29k-cfg-maxul', 200),
+			getVal('h29k-cfg-delta', '35')
+		).then(function(res) {
+			if (res && res.ok) {
+				ui.addNotification(null, E('p', res.message || '引擎配置已保存并生效。'), 'info');
+				return callH29kStatus().then(function(st) { self._updateDom(st); });
+			}
+			ui.addNotification(null, E('p', '保存失败：' + ((res && res.error) || '未知错误')), 'warning');
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', '调用失败：' + err.message), 'danger');
+		}).finally(function() {
+			if (btn) { btn.disabled = false; btn.textContent = '保存并立即应用'; }
+		});
+	},
+
+	_switchScene: function(sceneId) {
+		var self = this;
+		self._updateSceneHighlight(sceneId);
+		callSetScene(sceneId).then(function(res) {
+			if (res && res.ok) {
+				ui.addNotification(null, E('p', '已切换情景模式：' + sceneLabel(sceneId)), 'info');
+				return Promise.all([callH29kStatus(), callEngineStatus()]).then(function(arr) {
+					self._updateDom(arr[0]);
+					self._populateEngineForm(arr[1]);
+				});
+			}
+			ui.addNotification(null, E('p', '切换失败：' + ((res && res.error) || '未知错误')), 'warning');
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', '调用失败：' + err.message), 'danger');
+		});
+	},
+
+	_runProbeMtu: function() {
+		var self = this;
+		var btn = document.getElementById('h29k-mtu-btn');
+		if (btn) { btn.disabled = true; btn.textContent = '探测中...'; }
+		callProbeMtu().then(function(res) {
+			if (res && res.ok) {
+				ui.addNotification(null, E('p', '最优 MTU 探测完成：' + res.iface + ' MTU=' + res.best_mtu + ' (MSS=' + res.mss_v4 + ', ' + res.family + ')，已自动生效！'), 'info');
+				return callH29kStatus().then(function(st) { self._updateDom(st); });
+			}
+			ui.addNotification(null, E('p', 'MTU 探测失败：' + ((res && res.error) || '请检查 5G 网络连通性')), 'warning');
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', '探测失败：' + err.message), 'danger');
+		}).finally(function() {
+			if (btn) { btn.disabled = false; btn.textContent = '探测最优 MTU'; }
+		});
+	},
+
+	_runHealthCheck: function() {
+		ui.showModal('正在执行 8 项 5G 智能体检...', [
+			E('p', {}, '正在检测双温控、USB 链路、FCC 解锁、射频信号、延迟抖动、MTU/NAT1/UPnP、自适应 CAKE、SmartDNS 及四核 RPS 状态...')
+		]);
+		callHealthCheck().then(function(res) {
+			var score = (res && res.score) !== undefined ? res.score : 0;
+			var grade = (res && res.grade) || '-';
+			var items = (res && res.items) || [];
+			var sColor = score >= 90 ? '#1d8f4c' : (score >= 70 ? '#d48806' : '#cf222e');
+			var rows = items.map(function(it) {
+				var stCls = it.status === 'ok' ? 'is-on' : (it.status === 'warn' ? 'is-warn' : 'is-off');
+				var stTxt = it.status === 'ok' ? '正常' : (it.status === 'warn' ? '注意' : '异常');
+				return E('div', { 'class': 'h29k-health-row' }, [
+					E('div', { 'style': 'min-width:0' }, [
+						E('div', { 'style': 'font-weight:700;margin-bottom:2px' }, it.name),
+						E('div', { 'style': 'opacity:0.85' }, it.detail),
+						E('div', { 'style': 'opacity:0.65;font-size:11.5px;margin-top:2px' }, it.advice)
+					]),
+					E('span', { 'class': 'h29k-tag ' + stCls, 'style': 'flex:none' }, stTxt)
+				]);
+			});
+			ui.showModal('H29K 5G 智能体检报告', [
+				E('div', { 'class': 'h29k-health-head' }, [
+					E('div', { 'class': 'h29k-health-score', 'style': 'color:' + sColor }, String(score)),
+					E('div', {}, [
+						E('div', { 'style': 'font-size:15px;font-weight:700' }, '综合健康评级：' + grade),
+						E('div', { 'style': 'font-size:12px;opacity:0.75' }, '涵盖硬件温控、射频、协议栈、CAKE、DNS 与四核中断')
+					])
+				]),
+				E('div', { 'class': 'h29k-health-list' }, rows),
+				E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+					E('button', { 'class': 'btn cbi-button-positive', 'click': ui.hideModal }, '完成')
+				])
+			]);
+		}).catch(function(err) {
+			ui.showModal('体检失败', [
+				E('p', {}, '调用失败：' + err.message),
+				E('div', { 'class': 'right' }, [ E('button', { 'class': 'btn', 'click': ui.hideModal }, '关闭') ])
+			]);
+		});
+	},
+
+	_refreshRf: function(force, showToast) {
+		var self = this;
+		var btn = document.getElementById('h29k-rf-btn');
+		if (btn) { btn.disabled = true; btn.textContent = '读取中...'; }
+		callRfInfo(!!force).then(function(res) {
+			self._lastRf = res;
+			var setText = function(id, val) {
+				var el = document.getElementById(id);
+				if (el) el.textContent = val;
+			};
+			if (!res || !res.ok) {
+				setText('h29k-rf-rat', (res && res.error) || '未获取');
+				if (showToast) ui.addNotification(null, E('p', (res && res.error) || '射频读取失败'), 'warning');
+				return;
+			}
+			setText('h29k-rf-rat', res.rat || '未知制式');
+			setText('h29k-rf-band', (res.ca_summary || res.band || '-') + (res.dl_bw ? (' (' + res.dl_bw + ')') : ''));
+			setText('h29k-rf-cell', 'PCI ' + (res.pci || '-') + ' · ARFCN ' + (res.arfcn || '-') + (res.cell_id ? (' · CID ' + res.cell_id) : ''));
+
+			var rsrpEl = document.getElementById('h29k-rf-rsrp');
+			if (rsrpEl) rsrpEl.textContent = res.rsrp ? (String(res.rsrp).replace(/dBm/i, '').trim() + ' dBm') : '-';
+			var rsrpQ = sigQuality(res.rsrp, -125, -75);
+			var rsrpBar = document.getElementById('h29k-rf-rsrp-bar');
+			if (rsrpBar) { rsrpBar.style.width = rsrpQ.pct + '%'; rsrpBar.className = 'h29k-bar-fill ' + rsrpQ.cls; }
+
+			var sinrEl = document.getElementById('h29k-rf-sinr');
+			if (sinrEl) sinrEl.textContent = res.sinr ? (String(res.sinr).replace(/dB/i, '').trim() + ' dB') : '-';
+			var sinrQ = sigQuality(res.sinr, -5, 25);
+			var sinrBar = document.getElementById('h29k-rf-sinr-bar');
+			if (sinrBar) { sinrBar.style.width = sinrQ.pct + '%'; sinrBar.className = 'h29k-bar-fill ' + sinrQ.cls; }
+
+			var rsrqEl = document.getElementById('h29k-rf-rsrq');
+			if (rsrqEl) rsrqEl.textContent = res.rsrq ? (String(res.rsrq).replace(/dB/i, '').trim() + ' dB') : '-';
+			var rsrqQ = sigQuality(res.rsrq, -20, -3);
+			var rsrqBar = document.getElementById('h29k-rf-rsrq-bar');
+			if (rsrqBar) { rsrqBar.style.width = rsrqQ.pct + '%'; rsrqBar.className = 'h29k-bar-fill ' + rsrqQ.cls; }
+
+			var fccEl = document.getElementById('h29k-fcc-badge');
+			if (fccEl) {
+				if (res.fcc_state === 'unlocked') {
+					fccEl.textContent = 'FCC 功率已解锁';
+					fccEl.className = 'h29k-tag is-on';
+				} else if (res.fcc_state === 'locked') {
+					fccEl.textContent = 'FCC 限功中';
+					fccEl.className = 'h29k-tag is-warn';
+				} else {
+					fccEl.textContent = 'FCC 未知';
+					fccEl.className = 'h29k-tag';
+				}
+			}
+
+			if (res.modem_temp_c) setText('h29k-modem-temp-inline', res.modem_temp_c + ' °C');
+
+			/* Highlight active RAT mode button */
+			['sa_only', '4g5g', '4g_only', 'auto'].forEach(function(m) {
+				var b = document.getElementById('h29k-rat-btn-' + m);
+				if (b) b.className = 'h29k-btn is-sm' + (res.rat_mode === m ? ' is-active' : '');
+			});
+
+			/* Highlight locked NR bands */
+			var locked = Array.isArray(res.locked_nr) ? res.locked_nr.map(String) : [];
+			NR_BANDS.forEach(function(item) {
+				var chk = document.getElementById('h29k-band-chk-' + item.b);
+				var lbl = document.getElementById('h29k-band-lbl-' + item.b);
+				var isLk = locked.indexOf(item.b) >= 0;
+				if (chk) chk.checked = isLk;
+				if (lbl) lbl.className = 'h29k-band-chip' + (isLk ? ' is-locked' : '');
+			});
+
+			/* Cell lock status */
+			var cl = res.cell_lock || {};
+			var clBadge = document.getElementById('h29k-cell-lock-badge');
+			if (clBadge) {
+				if (cl.locked) {
+					clBadge.textContent = '已锁小区：' + (cl.rat || '') + ' PCI=' + (cl.pci || '-') + ' ARFCN=' + (cl.arfcn || '-');
+					clBadge.className = 'h29k-tag is-info';
+				} else {
+					clBadge.textContent = '小区未锁定（自动选站）';
+					clBadge.className = 'h29k-tag';
+				}
+			}
+
+			if (showToast) ui.addNotification(null, E('p', '已更新 5G 射频信号、CA 与锁频状态。'), 'info');
+		}).catch(function(err) {
+			if (showToast) ui.addNotification(null, E('p', '射频查询失败：' + err.message), 'danger');
+		}).finally(function() {
+			if (btn) { btn.disabled = false; btn.textContent = '刷新射频'; }
+		});
+	},
+
+	_applyRfAction: function(payload, confirmMsg) {
+		var self = this;
+		var run = function() {
+			ui.addNotification(null, E('p', '正在向 FM350-GL 下发指令...'), 'info');
+			callSetRfLock(
+				payload.action || '',
+				payload.rat || '',
+				payload.bands || '',
+				payload.cell_rat || '',
+				payload.pci || '',
+				payload.arfcn || '',
+				payload.band || '',
+				payload.scs || ''
+			).then(function(res) {
+				if (res && res.ok) {
+					ui.addNotification(null, E('p', res.message || '操作成功。'), 'info');
+					setTimeout(function() { self._refreshRf(true, false); }, 1500);
+				} else {
+					ui.addNotification(null, E('p', (res && (res.message || res.error)) || '操作失败'), 'warning');
+				}
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', '调用失败：' + err.message), 'danger');
+			});
+		};
+
+		if (confirmMsg) {
+			ui.showModal('确认射频操作', [
+				E('p', {}, confirmMsg),
+				E('div', { 'class': 'right' }, [
+					E('button', { 'class': 'btn', 'click': ui.hideModal }, '取消'),
+					' ',
+					E('button', { 'class': 'btn cbi-button-negative important', 'click': function() { ui.hideModal(); run(); } }, '确认执行')
+				])
+			]);
+		} else {
+			run();
+		}
 	},
 
 	_handleResetModem: function() {
@@ -309,8 +709,10 @@ return view.extend({
 		});
 	},
 
-	render: function(data) {
+	render: function(loaded) {
 		var self = this;
+		var data = (loaded && loaded[0]) || {};
+		var engData = (loaded && loaded[1]) || {};
 
 		if (!document.getElementById('h29k-panel-css')) {
 			var link = document.createElement('link');
@@ -322,6 +724,7 @@ return view.extend({
 
 		var quickLinks = [
 			{ title: '5G 模组管理', desc: 'QModem · 锁频/信号/短信', url: L.url('admin/modem/qmodem'), ico: 'M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01' },
+			{ title: 'SmartDNS 加速', desc: '多上游并发优选 / 乐观缓存', url: L.url('admin/services/smartdns'), ico: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z' },
 			{ title: 'OpenClash', desc: 'Mihomo 核心 · 分流规则', url: L.url('admin/services/openclash'), ico: 'M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5' },
 			{ title: '蒲公英组网', desc: '贝锐 SD-WAN 异地互联', url: L.url('admin/services/pgyvpn'), ico: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM8 12h8M12 8v8' },
 			{ title: '网易 UU 远程开机', desc: 'UU 辅助开机 · 游戏加速', url: L.url('admin/services/uugamebooster'), ico: 'M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10' },
@@ -330,12 +733,11 @@ return view.extend({
 			{ title: 'Lucky 公网工具', desc: 'IPv6 DDNS / 反代 / SSL', url: L.url('admin/services/lucky'), ico: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z' },
 			{ title: 'ZeroTier 组网', desc: '异地内网穿透访问', url: L.url('admin/vpn/zerotier'), ico: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' },
 			{ title: '多线热备 MWAN3', desc: '宽带 + 5G 自动切换', url: L.url('admin/network/mwan3'), ico: 'M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5' },
-			{ title: 'SQM 抗延迟', desc: 'CAKE 智能流控降抖动', url: L.url('admin/network/sqm'), ico: 'M13 2L3 14h9l-1 8 10-12h-9l1-8z' },
+			{ title: 'SQM 静态流控', desc: 'CAKE 智能流控降抖动', url: L.url('admin/network/sqm'), ico: 'M4 20h16M4 14h10M4 8h16' },
 			{ title: '网页终端 ttyd', desc: '浏览器直连 Shell / AT', url: L.url('admin/system/ttyd'), ico: 'M4 17l6-6-6-6M12 19h8' },
 			{ title: '文件管理', desc: '在线浏览与上传配置', url: L.url('admin/system/filebrowser'), ico: 'M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z' },
 			{ title: 'Samba4 轻 NAS', desc: 'U 盘 / TF 卡局域网共享', url: L.url('admin/nas/samba4'), ico: 'M2 12h20M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z' },
 			{ title: 'UPnP 端口映射', desc: '自动 UPnP / NAT-PMP', url: L.url('admin/services/upnp'), ico: 'M8 17l4 4 4-4M12 12v9M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29' },
-			{ title: '断网守护 Watchcat', desc: '掉线自动重拨与自愈', url: L.url('admin/services/watchcat'), ico: 'M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15' },
 			{ title: 'MaoFan 仪表盘', desc: '连接流向图 / STUN NAT', url: L.url('admin/dashboard'), ico: 'M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' }
 		];
 
@@ -371,14 +773,22 @@ return view.extend({
 		sparkSvg.appendChild(txLine);
 
 		var viewNode = E('div', { 'class': 'h29k-cockpit' }, [
-			/* Top Bar */
+			/* Top Action Bar */
 			E('div', { 'class': 'h29k-top' }, [
 				E('div', { 'class': 'h29k-top-left' }, [
 					E('h2', { 'class': 'h29k-title' }, 'H29K 5G 控制台'),
 					E('span', { 'id': 'h29k-link-badge', 'class': 'h29k-badge is-off' }, '检测中...'),
-					E('span', { 'class': 'h29k-badge is-info' }, 'RK3528 · FM350-GL-00')
+					E('span', { 'id': 'h29k-scene-badge', 'class': 'h29k-badge is-info' }, '模式 · 智能均衡'),
+					E('span', { 'id': 'h29k-cpu-badge', 'class': 'h29k-badge is-info' }, 'CPU -')
 				]),
 				E('div', { 'class': 'h29k-top-actions' }, [
+					E('button', {
+						'class': 'h29k-btn is-accent',
+						'click': function() { self._runHealthCheck(); }
+					}, [
+						svgIcon('M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4L12 14.01l-3-3'),
+						'一键智能体检'
+					]),
 					E('button', {
 						'class': 'h29k-btn',
 						'click': function() { self._handleResetModem(); }
@@ -396,7 +806,23 @@ return view.extend({
 				])
 			]),
 
-			/* Row 1: Live 5G Speed Curve + IP/Address Card */
+			/* 4 Interactive Hardware-Software Scene Cards */
+			E('div', { 'class': 'h29k-scene-grid' }, SCENES.map(function(sc) {
+				return E('button', {
+					'type': 'button',
+					'id': 'h29k-scene-' + sc.id,
+					'class': 'h29k-scene-card',
+					'click': function() { self._switchScene(sc.id); }
+				}, [
+					E('div', { 'class': 'h29k-scene-ico' }, [ svgIcon(sc.ico) ]),
+					E('div', { 'class': 'h29k-scene-meta' }, [
+						E('span', { 'class': 'h29k-scene-name' }, sc.name),
+						E('span', { 'class': 'h29k-scene-desc' }, sc.desc)
+					])
+				]);
+			})),
+
+			/* Row 1: Live 5G Speed Curve + Adaptive CAKE/MTU Bar & IP Card */
 			E('div', { 'class': 'h29k-main-split' }, [
 				E('div', { 'class': 'h29k-card' }, [
 					E('div', { 'class': 'h29k-speed-header' }, [
@@ -418,7 +844,20 @@ return view.extend({
 						]),
 						E('span', { 'id': 'h29k-total-traffic', 'class': 'h29k-badge is-info' }, '↓ 0 B · ↑ 0 B')
 					]),
-					E('div', { 'class': 'h29k-chart-box' }, [ sparkSvg ])
+					E('div', { 'class': 'h29k-chart-box' }, [ sparkSvg ]),
+					E('div', { 'class': 'h29k-cake-strip' }, [
+						E('div', { 'class': 'h29k-cake-pills' }, [
+							E('span', { 'id': 'h29k-cake-status', 'class': 'h29k-tag is-info' }, 'CAKE 检测中'),
+							E('span', { 'id': 'h29k-rtt-status', 'class': 'h29k-tag' }, '空闲省流 (0 ping)'),
+							E('span', { 'id': 'h29k-mtu-status', 'class': 'h29k-tag' }, 'MTU -')
+						]),
+						E('button', {
+							'id': 'h29k-mtu-btn',
+							'type': 'button',
+							'class': 'h29k-btn is-sm is-accent',
+							'click': function() { self._runProbeMtu(); }
+						}, '探测最优 MTU')
+					])
 				]),
 
 				E('div', { 'class': 'h29k-card' }, [
@@ -451,12 +890,150 @@ return view.extend({
 						E('div', { 'class': 'h29k-info-row' }, [
 							E('span', { 'class': 'h29k-info-key' }, '硬件加速'),
 							E('span', { 'class': 'h29k-info-val' }, 'SMP绑核 · RPS · ARMv8 CE · UPnP')
+						]),
+						E('div', { 'class': 'h29k-info-row' }, [
+							E('span', { 'class': 'h29k-info-key' }, '三级自愈守护'),
+							E('span', { 'id': 'h29k-heal-badge', 'class': 'h29k-info-val' }, '守护正常 · 0 次异常')
 						])
 					])
 				])
 			]),
 
-			/* Row 1.5: 5G QCI / 5QI & Subscription AMBR Card */
+			/* Row 1.5: 5G RF Signal, CA, RAT Switch, Band Lock & Cell Lock */
+			E('div', { 'class': 'h29k-card' }, [
+				E('div', { 'class': 'h29k-card-title' }, [
+					E('span', { 'class': 'h29k-card-title-left' }, [
+						svgIcon('M2 20h.01M7 20v-4M12 20v-8M17 20V8M22 4v16'),
+						'5G 射频信号 · 载波聚合 · 可视化锁频锁小区'
+					]),
+					E('div', { 'style': 'display:flex;align-items:center;gap:7px;flex-wrap:wrap' }, [
+						E('span', { 'id': 'h29k-fcc-badge', 'class': 'h29k-tag' }, 'FCC 未知'),
+						E('button', {
+							'type': 'button',
+							'class': 'h29k-btn is-sm',
+							'click': function() { self._applyRfAction({ action: 'unlock_fcc' }); }
+						}, '解锁 FCC 功率'),
+						E('button', {
+							'id': 'h29k-rf-btn',
+							'type': 'button',
+							'class': 'h29k-btn is-sm is-accent',
+							'click': function() { self._refreshRf(true, true); }
+						}, '刷新射频')
+					])
+				]),
+				E('div', { 'class': 'h29k-info-row', 'style': 'flex-wrap:wrap' }, [
+					E('span', {}, [ E('strong', { 'id': 'h29k-rf-rat' }, '读取中...'), '  ·  ', E('span', { 'id': 'h29k-rf-band', 'style': 'color:var(--h29k-accent);font-weight:700' }, '-') ]),
+					E('span', { 'id': 'h29k-rf-cell', 'style': 'color:var(--h29k-muted);font-size:12px' }, 'PCI - · ARFCN -')
+				]),
+				E('div', { 'class': 'h29k-rf-metrics' }, [
+					E('div', { 'class': 'h29k-sig-box' }, [
+						E('div', { 'class': 'h29k-sig-head' }, [ E('span', {}, 'RSRP 接收功率'), E('span', { 'id': 'h29k-rf-rsrp', 'class': 'h29k-sig-val' }, '-') ]),
+						E('div', { 'class': 'h29k-bar-track' }, [ E('div', { 'id': 'h29k-rf-rsrp-bar', 'class': 'h29k-bar-fill', 'style': 'width:0%' }) ])
+					]),
+					E('div', { 'class': 'h29k-sig-box' }, [
+						E('div', { 'class': 'h29k-sig-head' }, [ E('span', {}, 'SINR 信噪比'), E('span', { 'id': 'h29k-rf-sinr', 'class': 'h29k-sig-val' }, '-') ]),
+						E('div', { 'class': 'h29k-bar-track' }, [ E('div', { 'id': 'h29k-rf-sinr-bar', 'class': 'h29k-bar-fill', 'style': 'width:0%' }) ])
+					]),
+					E('div', { 'class': 'h29k-sig-box' }, [
+						E('div', { 'class': 'h29k-sig-head' }, [ E('span', {}, 'RSRQ 信号质量'), E('span', { 'id': 'h29k-rf-rsrq', 'class': 'h29k-sig-val' }, '-') ]),
+						E('div', { 'class': 'h29k-bar-track' }, [ E('div', { 'id': 'h29k-rf-rsrq-bar', 'class': 'h29k-bar-fill', 'style': 'width:0%' }) ])
+					])
+				]),
+				E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px' }, [
+					E('div', { 'class': 'h29k-rat-group' }, [
+						E('span', { 'style': 'font-size:12px;color:var(--h29k-muted);align-self:center' }, '制式切换：'),
+						E('button', { 'id': 'h29k-rat-btn-sa_only', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: 'sa_only' }, '强制仅 5G SA 可降低延迟并避免NSA绕路；若当地无 SA 覆盖可能会短暂断网，确认切换？'); } }, '仅 5G SA'),
+						E('button', { 'id': 'h29k-rat-btn-4g5g', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: '4g5g' }); } }, '4G+5G 自动'),
+						E('button', { 'id': 'h29k-rat-btn-4g_only', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: '4g_only' }); } }, '仅 4G'),
+						E('button', { 'id': 'h29k-rat-btn-auto', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: 'auto' }); } }, '全网自动')
+					]),
+					E('span', { 'id': 'h29k-cell-lock-badge', 'class': 'h29k-tag' }, '小区未锁定')
+				]),
+				E('div', { 'style': 'display:flex;flex-direction:column;gap:8px' }, [
+					E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px' }, [
+						E('span', { 'style': 'font-size:12px;color:var(--h29k-muted);font-weight:600' }, '5G NR 频段锁定（建议勾选 N41 / N78 大带宽主频）：'),
+						E('div', { 'style': 'display:flex;gap:7px' }, [
+							E('button', {
+								'type': 'button',
+								'class': 'h29k-btn is-sm is-primary',
+								'click': function() {
+									var picked = [];
+									NR_BANDS.forEach(function(item) {
+										var c = document.getElementById('h29k-band-chk-' + item.b);
+										if (c && c.checked) picked.push(item.b);
+									});
+									if (!picked.length) {
+										ui.addNotification(null, E('p', '请先勾选至少一个 5G NR 频段。'), 'warning');
+										return;
+									}
+									self._applyRfAction({ action: 'lock_nr_bands', bands: picked.join(',') });
+								}
+							}, '锁定所选频段'),
+							E('button', {
+								'type': 'button',
+								'class': 'h29k-btn is-sm',
+								'click': function() { self._applyRfAction({ action: 'lock_nr_bands', bands: 'all' }); }
+							}, '恢复全频段')
+						])
+					]),
+					E('div', { 'class': 'h29k-band-grid' }, NR_BANDS.map(function(item) {
+						return E('label', { 'id': 'h29k-band-lbl-' + item.b, 'class': 'h29k-band-chip' }, [
+							E('input', { 'type': 'checkbox', 'id': 'h29k-band-chk-' + item.b }),
+							E('span', {}, item.label),
+							E('span', { 'style': 'font-weight:400;opacity:0.7;font-size:11px' }, item.note)
+						]);
+					}))
+				]),
+				E('details', { 'class': 'h29k-details' }, [
+					E('summary', {}, '基站小区 / PCI 精准锁定（防止基站频繁切换导致游戏跳 ping）'),
+					E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;margin-bottom:6px' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'h29k-btn is-sm is-accent',
+							'click': function() {
+								var rf = self._lastRf || {};
+								if (!rf.pci || !rf.arfcn) {
+									ui.addNotification(null, E('p', '当前没有可用的服务小区信息，请先刷新射频。'), 'warning');
+									return;
+								}
+								var isNr = String(rf.rat || '').toUpperCase().indexOf('NR') >= 0 || String(rf.band || '').charAt(0) === 'N';
+								document.getElementById('h29k-cl-rat').value = isNr ? '1' : '0';
+								document.getElementById('h29k-cl-arfcn').value = rf.arfcn || '';
+								document.getElementById('h29k-cl-pci').value = rf.pci || '';
+								document.getElementById('h29k-cl-band').value = String(rf.band || '').replace(/[^0-9]/g, '');
+							}
+						}, '填入当前服务小区'),
+						E('button', {
+							'type': 'button',
+							'class': 'h29k-btn is-sm is-primary',
+							'click': function() {
+								self._applyRfAction({
+									action: 'lock_cell',
+									cell_rat: document.getElementById('h29k-cl-rat').value,
+									arfcn: document.getElementById('h29k-cl-arfcn').value.trim(),
+									pci: document.getElementById('h29k-cl-pci').value.trim(),
+									band: document.getElementById('h29k-cl-band').value.trim(),
+									scs: document.getElementById('h29k-cl-scs').value
+								}, '锁定指定基站小区后，若该小区维护或停机可能会断网，确认锁定？');
+							}
+						}, '锁定小区'),
+						E('button', {
+							'type': 'button',
+							'class': 'h29k-btn is-sm',
+							'click': function() { self._applyRfAction({ action: 'unlock_cell' }); }
+						}, '解除小区锁')
+					]),
+					E('div', { 'class': 'h29k-cell-form' }, [
+						E('label', { 'class': 'h29k-field' }, [ E('span', {}, '制式'), E('select', { 'id': 'h29k-cl-rat' }, [ E('option', { 'value': '1' }, '5G NR'), E('option', { 'value': '0' }, '4G LTE') ]) ]),
+						E('label', { 'class': 'h29k-field' }, [ E('span', {}, 'ARFCN 频点'), E('input', { 'id': 'h29k-cl-arfcn', 'type': 'text', 'placeholder': '如 633984' }) ]),
+						E('label', { 'class': 'h29k-field' }, [ E('span', {}, 'PCI 物理小区'), E('input', { 'id': 'h29k-cl-pci', 'type': 'text', 'placeholder': '如 123' }) ]),
+						E('label', { 'class': 'h29k-field' }, [ E('span', {}, 'Band 号'), E('input', { 'id': 'h29k-cl-band', 'type': 'text', 'placeholder': '如 78 / 41' }) ]),
+						E('label', { 'class': 'h29k-field' }, [ E('span', {}, 'SCS 子载波'), E('select', { 'id': 'h29k-cl-scs' }, [ E('option', { 'value': '1' }, '30kHz (默认)'), E('option', { 'value': '0' }, '15kHz') ]) ])
+					])
+				])
+			]),
+
+			/* Row 1.75: 5G QCI / 5QI & Subscription AMBR Card */
 			E('div', { 'class': 'h29k-card' }, [
 				E('div', { 'class': 'h29k-card-title' }, [
 					E('span', { 'class': 'h29k-card-title-left' }, [
@@ -467,8 +1044,8 @@ return view.extend({
 						E('span', { 'id': 'h29k-qci-badge', 'class': 'h29k-tag' }, '读取中...'),
 						E('button', {
 							'id': 'h29k-qos-btn',
-							'class': 'h29k-btn',
-							'style': 'padding:4px 11px;font-size:12px',
+							'type': 'button',
+							'class': 'h29k-btn is-sm',
 							'click': function() { self._refreshQos(true); }
 						}, '查询 QCI / 签约信息')
 					])
@@ -491,28 +1068,29 @@ return view.extend({
 						E('span', { 'id': 'h29k-apn', 'class': 'h29k-info-val' }, '-')
 					])
 				]),
-				E('details', { 'style': 'font-size:12px;color:var(--h29k-muted)' }, [
-					E('summary', { 'style': 'cursor:pointer;user-select:none' }, '查看原始 AT 签约报文 (AT+CGEQOSRDP / AT+CGCONTRDP)'),
+				E('details', { 'class': 'h29k-details' }, [
+					E('summary', {}, '查看原始 AT 签约报文 (AT+CGEQOSRDP / AT+CGCONTRDP)'),
 					E('pre', {
 						'id': 'h29k-qos-raw',
-						'style': 'margin:8px 0 0;padding:10px 12px;border-radius:10px;background:var(--h29k-subtle);border:1px solid var(--h29k-border);overflow-x:auto;font-size:11.5px;line-height:1.45;color:var(--h29k-ink)'
+						'style': 'margin:6px 0 0;padding:10px 12px;border-radius:10px;background:var(--h29k-subtle);border:1px solid var(--h29k-border);overflow-x:auto;font-size:11.5px;line-height:1.45;color:var(--h29k-ink)'
 					}, '点击“查询 QCI / 签约信息”获取原始报文')
 				])
 			]),
 
-			/* Row 2: 4-Column Telemetry */
+			/* Row 2: 4-Column Hardware & Service Telemetry */
 			E('div', { 'class': 'h29k-grid-4' }, [
 				E('div', { 'class': 'h29k-card' }, [
 					E('div', { 'class': 'h29k-card-title' }, [
 						E('span', { 'class': 'h29k-card-title-left' }, [
 							svgIcon('M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z'),
-							'RK3528 核心温度'
+							'RK3528 双温控状态'
 						])
 					]),
 					E('div', { 'id': 'h29k-temp', 'class': 'h29k-big-num' }, '-- °C'),
 					E('div', { 'class': 'h29k-bar-track' }, [
 						E('div', { 'id': 'h29k-temp-bar', 'class': 'h29k-bar-fill', 'style': 'width:20%' })
 					]),
+					E('div', { 'class': 'h29k-kv' }, [ E('span', {}, 'FM350-GL 温度'), E('span', { 'id': 'h29k-modem-temp-inline' }, '待读取') ]),
 					E('div', { 'class': 'h29k-kv' }, [ E('span', {}, '系统负载'), E('span', { 'id': 'h29k-load' }, '-') ]),
 					E('div', { 'class': 'h29k-kv' }, [ E('span', {}, '运行时间'), E('span', { 'id': 'h29k-uptime' }, '-') ])
 				]),
@@ -540,7 +1118,7 @@ return view.extend({
 						])
 					]),
 					E('div', { 'id': 'h29k-modem-usb', 'class': 'h29k-info-val', 'style': 'text-align:left;font-size:15px' }, '-'),
-					E('div', { 'class': 'h29k-kv' }, [ E('span', {}, 'USB 电源'), E('span', { 'id': 'h29k-modem-pwr' }, '-') ]),
+					E('div', { 'class': 'h29k-kv' }, [ E('span', {}, 'USB / FCC'), E('span', { 'id': 'h29k-modem-pwr' }, '-') ]),
 					E('div', { 'class': 'h29k-kv' }, [ E('span', {}, '5G 指示灯'), E('span', { 'id': 'h29k-led-5g' }, '-') ])
 				]),
 
@@ -548,11 +1126,13 @@ return view.extend({
 					E('div', { 'class': 'h29k-card-title' }, [
 						E('span', { 'class': 'h29k-card-title-left' }, [
 							svgIcon('M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75'),
-							'在线终端与服务'
+							'在线终端与核心服务'
 						])
 					]),
 					E('div', { 'id': 'h29k-clients', 'class': 'h29k-big-num' }, '0 台在线'),
 					E('div', { 'class': 'h29k-tags' }, [
+						E('span', { 'id': 'h29k-svc-guardian', 'class': 'h29k-tag' }, '5G引擎'),
+						E('span', { 'id': 'h29k-svc-smartdns', 'class': 'h29k-tag' }, 'SmartDNS'),
 						E('span', { 'id': 'h29k-svc-openclash', 'class': 'h29k-tag' }, 'OpenClash'),
 						E('span', { 'id': 'h29k-svc-lucky', 'class': 'h29k-tag' }, 'Lucky'),
 						E('span', { 'id': 'h29k-svc-pgyvpn', 'class': 'h29k-tag' }, '蒲公英'),
@@ -562,6 +1142,51 @@ return view.extend({
 						E('span', { 'id': 'h29k-svc-samba', 'class': 'h29k-tag' }, 'Samba4'),
 						E('span', { 'id': 'h29k-svc-ttyd', 'class': 'h29k-tag' }, 'ttyd'),
 						E('span', { 'id': 'h29k-svc-mwan3', 'class': 'h29k-tag' }, 'MWAN3')
+					])
+				])
+			]),
+
+			/* Row 3: Smart Engine & Hardware Overhead Settings (Collapsible) */
+			E('div', { 'class': 'h29k-card' }, [
+				E('details', { 'class': 'h29k-details' }, [
+					E('summary', {}, '5G 智能引擎与硬件开销高级设置（自适应 CAKE · 双温控 · 三级自愈 · MTU · SmartDNS · 静默灯）'),
+					E('div', { 'style': 'display:flex;flex-direction:column;gap:12px;margin-top:8px' }, [
+						E('div', { 'class': 'h29k-switch-grid' }, [
+							E('label', { 'class': 'h29k-switch' }, [ E('input', { 'type': 'checkbox', 'id': 'h29k-cfg-fcc' }), E('span', {}, '开机自动解锁 FCC 发射功率') ]),
+							E('label', { 'class': 'h29k-switch' }, [ E('input', { 'type': 'checkbox', 'id': 'h29k-cfg-thermal' }), E('span', {}, '启用软硬双温控过热保护') ]),
+							E('label', { 'class': 'h29k-switch' }, [ E('input', { 'type': 'checkbox', 'id': 'h29k-cfg-watchdog' }), E('span', {}, '5G 三级无感自愈守护') ]),
+							E('label', { 'class': 'h29k-switch' }, [ E('input', { 'type': 'checkbox', 'id': 'h29k-cfg-automtu' }), E('span', {}, '拨号后自动探测最优 MTU') ]),
+							E('label', { 'class': 'h29k-switch' }, [ E('input', { 'type': 'checkbox', 'id': 'h29k-cfg-dns' }), E('span', {}, 'SmartDNS 并发优选加速') ]),
+							E('label', { 'class': 'h29k-switch' }, [ E('input', { 'type': 'checkbox', 'id': 'h29k-cfg-stealth' }), E('span', {}, '机身指示灯夜间静默关闭') ])
+						]),
+						E('div', { 'class': 'h29k-form-grid' }, [
+							E('label', { 'class': 'h29k-field' }, [
+								E('span', {}, '自适应 CAKE 流控模式'),
+								E('select', { 'id': 'h29k-cfg-armode' }, [
+									E('option', { 'value': 'off' }, '关闭（零流控开销）'),
+									E('option', { 'value': 'ul_only' }, '仅上行抗膨胀（低开销推荐）'),
+									E('option', { 'value': 'both' }, '双向全流控（电竞抗延迟）')
+								])
+							]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '最大允许延迟增量 ΔRTT (ms)'), E('input', { 'id': 'h29k-cfg-delta', 'type': 'number', 'min': '10', 'max': '200' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '双温控保护阈值 (°C)'), E('input', { 'id': 'h29k-cfg-tlimit', 'type': 'number', 'min': '60', 'max': '90' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '手动固定 MTU (0=自动)'), E('input', { 'id': 'h29k-cfg-custom-mtu', 'type': 'number', 'min': '0', 'max': '1500' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '基准下行速率 (Mbps)'), E('input', { 'id': 'h29k-cfg-basedl', 'type': 'number', 'min': '10', 'max': '2000' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '最小 / 最大下行 (Mbps) · 最小'), E('input', { 'id': 'h29k-cfg-mindl', 'type': 'number', 'min': '5', 'max': '1000' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '最大下行上限 (Mbps)'), E('input', { 'id': 'h29k-cfg-maxdl', 'type': 'number', 'min': '20', 'max': '2500' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '基准上行速率 (Mbps)'), E('input', { 'id': 'h29k-cfg-baseul', 'type': 'number', 'min': '5', 'max': '500' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '最小上行下限 (Mbps)'), E('input', { 'id': 'h29k-cfg-minul', 'type': 'number', 'min': '2', 'max': '300' }) ]),
+							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '最大上行上限 (Mbps)'), E('input', { 'id': 'h29k-cfg-maxul', 'type': 'number', 'min': '10', 'max': '1000' }) ])
+						]),
+						E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px' }, [
+							E('span', { 'style': 'font-size:12px;color:var(--h29k-muted)' }, '注：空闲低流量时守护进程自动休眠（0 ping / 0 tc 调用，零闪存写入），仅在重负载时动态调控 CAKE。'),
+							E('button', {
+								'id': 'h29k-save-eng-btn',
+								'type': 'button',
+								'class': 'h29k-btn is-primary',
+								'click': function() { self._saveEngineConfig(); }
+							}, '保存并立即应用')
+						])
 					])
 				])
 			]),
@@ -581,6 +1206,8 @@ return view.extend({
 
 		requestAnimationFrame(function() {
 			self._updateDom(data);
+			self._populateEngineForm(engData);
+			self._refreshRf(false, false);
 			self._refreshQos(false);
 		});
 

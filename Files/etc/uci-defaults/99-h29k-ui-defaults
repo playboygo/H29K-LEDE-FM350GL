@@ -89,7 +89,74 @@ if [ -x /etc/init.d/mwan3 ]; then
 	/etc/init.d/mwan3 disable 2>/dev/null || true
 fi
 
-# 7. Bind H29K physical blue:5g LED (gpio4 RK_PC3) to FM350-GL usb0 netdev link/tx/rx
+# 7. Ensure WAN firewall zone has MSS clamping (mtu_fix=1) for 5G tunnels
+if [ -f /etc/config/firewall ]; then
+	WAN_ZONE=$(uci show firewall 2>/dev/null | awk -F'[.=]' '/\.name='\''?wan'\''?$/{print $2; exit}')
+	if [ -n "$WAN_ZONE" ]; then
+		uci -q set "firewall.${WAN_ZONE}.mtu_fix=1"
+		uci -q commit firewall
+	fi
+fi
+
+# 8. Tune dnsmasq cache & pre-seed SmartDNS (multi-upstream fastest-ip + serve-expired on port 6053)
+if [ -f /etc/config/dhcp ]; then
+	uci -q set dhcp.@dnsmasq[0].cachesize='10000'
+	uci -q commit dhcp
+fi
+if [ -f /etc/config/smartdns ]; then
+	uci -q batch <<-EOF
+		set smartdns.@smartdns[0].enabled='1'
+		set smartdns.@smartdns[0].port='6053'
+		set smartdns.@smartdns[0].auto_set_dnsmasq='1'
+		set smartdns.@smartdns[0].cache_size='8192'
+		set smartdns.@smartdns[0].prefetch_domain='1'
+		set smartdns.@smartdns[0].serve_expired='1'
+		set smartdns.@smartdns[0].speed_check_mode='ping,tcp:80,tcp:443'
+		set smartdns.@smartdns[0].response_mode='fastest-ip'
+		set smartdns.@smartdns[0].dualstack_ip_selection='1'
+		commit smartdns
+	EOF
+	if ! uci -q get smartdns.@server[0] >/dev/null 2>&1; then
+		uci -q batch <<-EOF
+			add smartdns server
+			set smartdns.@server[-1].enabled='1'
+			set smartdns.@server[-1].name='AliDNS'
+			set smartdns.@server[-1].ip='223.5.5.5'
+			set smartdns.@server[-1].type='udp'
+			add smartdns server
+			set smartdns.@server[-1].enabled='1'
+			set smartdns.@server[-1].name='DNSPod'
+			set smartdns.@server[-1].ip='119.29.29.29'
+			set smartdns.@server[-1].type='udp'
+			add smartdns server
+			set smartdns.@server[-1].enabled='1'
+			set smartdns.@server[-1].name='AliDoH'
+			set smartdns.@server[-1].ip='https://dns.alidns.com/dns-query'
+			set smartdns.@server[-1].type='https'
+			add smartdns server
+			set smartdns.@server[-1].enabled='1'
+			set smartdns.@server[-1].name='DNSPodDoH'
+			set smartdns.@server[-1].ip='https://doh.pub/dns-query'
+			set smartdns.@server[-1].type='https'
+			commit smartdns
+		EOF
+	fi
+fi
+if [ -x /etc/init.d/smartdns ]; then
+	/etc/init.d/smartdns enable 2>/dev/null || true
+fi
+
+# 9. Disable static SQM so it never collides with adaptive CAKE in h29k-5g-guardian
+if [ -x /etc/init.d/sqm ]; then
+	/etc/init.d/sqm disable 2>/dev/null || true
+fi
+
+# 10. Enable H29K 5G Smart Enhancement & Coordination Engine
+if [ -x /etc/init.d/h29k-5g-guardian ]; then
+	/etc/init.d/h29k-5g-guardian enable 2>/dev/null || true
+fi
+
+# 11. Bind H29K physical blue:5g LED (gpio4 RK_PC3) to FM350-GL usb0 netdev link/tx/rx
 if [ -f /etc/config/system ] && ! uci -q get system.led_h29k_5g >/dev/null 2>&1; then
 	uci -q batch <<-EOF
 		set system.led_h29k_5g=led

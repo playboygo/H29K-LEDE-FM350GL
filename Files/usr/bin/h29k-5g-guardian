@@ -1,0 +1,1072 @@
+#!/bin/sh
+# H29K (RK3528) + Fibocom FM350-GL-00 (F27) Smart Hardware-Software Coordination Engine
+# Subcommands: daemon | apply | teardown_sqm | probe_mtu | set_scene <scene> | health_check
+
+STATE_FILE="/tmp/run/h29k_5g_state.json"
+RF_CACHE_FILE="/tmp/run/h29k_rf_cache.json"
+PID_FILE="/tmp/run/h29k_guardian.pid"
+FCC_DONE_FILE="/tmp/run/h29k_fcc_done"
+AT_LOCK_DIR="/tmp/lock/h29k_at.lock"
+CPUFREQ_DIR="/sys/devices/system/cpu/cpufreq/policy0"
+PING_BIN="/usr/bin/ping"
+[ -x "$PING_BIN" ] || PING_BIN="$(command -v ping 2>/dev/null)"
+
+mkdir -p /tmp/run /tmp/lock 2>/dev/null
+
+# ---------- Config Helpers ----------
+
+uci_get_def() {
+	local val
+	val=$(uci -q get "$1" 2>/dev/null)
+	if [ -n "$val" ]; then
+		printf '%s' "$val"
+	else
+		printf '%s' "$2"
+	fi
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+clamp_int() {
+	local v="$1" lo="$2" hi="$3"
+	is_uint "$v" || v="$lo"
+	[ "$v" -lt "$lo" ] && v="$lo"
+	[ "$v" -gt "$hi" ] && v="$hi"
+	printf '%d' "$v"
+}
+
+load_cfg() {
+	SCENE=$(uci_get_def h29k.main.scene "balanced")
+	FCC_UNLOCK=$(uci_get_def h29k.main.fcc_unlock "1")
+	THERMAL_GUARD=$(uci_get_def h29k.main.thermal_guard "1")
+	THERMAL_LIMIT=$(clamp_int "$(uci_get_def h29k.main.thermal_limit 78)" 60 90)
+	WATCHDOG=$(uci_get_def h29k.main.watchdog "1")
+	AUTO_MTU=$(uci_get_def h29k.main.auto_mtu "1")
+	CUSTOM_MTU=$(clamp_int "$(uci_get_def h29k.main.custom_mtu 0)" 0 1500)
+	STEALTH_LED=$(uci_get_def h29k.main.stealth_led "0")
+	DNS_ACCEL=$(uci_get_def h29k.main.dns_accel "1")
+
+	AR_MODE=$(uci_get_def h29k.autorate.mode "ul_only")
+	case "$AR_MODE" in
+		off|ul_only|both) ;;
+		*) AR_MODE="ul_only" ;;
+	esac
+	BASE_DL=$(clamp_int "$(uci_get_def h29k.autorate.base_dl 350000)" 10000 2000000)
+	MIN_DL=$(clamp_int "$(uci_get_def h29k.autorate.min_dl 60000)" 5000 1000000)
+	MAX_DL=$(clamp_int "$(uci_get_def h29k.autorate.max_dl 900000)" 20000 2500000)
+	[ "$MIN_DL" -gt "$MAX_DL" ] && MIN_DL="$MAX_DL"
+	BASE_DL=$(clamp_int "$BASE_DL" "$MIN_DL" "$MAX_DL")
+
+	BASE_UL=$(clamp_int "$(uci_get_def h29k.autorate.base_ul 60000)" 5000 500000)
+	MIN_UL=$(clamp_int "$(uci_get_def h29k.autorate.min_ul 10000)" 2000 300000)
+	MAX_UL=$(clamp_int "$(uci_get_def h29k.autorate.max_ul 200000)" 10000 1000000)
+	[ "$MIN_UL" -gt "$MAX_UL" ] && MIN_UL="$MAX_UL"
+	BASE_UL=$(clamp_int "$BASE_UL" "$MIN_UL" "$MAX_UL")
+
+	MAX_DELTA_MS=$(clamp_int "$(uci_get_def h29k.autorate.max_delta_ms 35)" 10 200)
+	PING_HOST1=$(uci_get_def h29k.autorate.ping_host1 "223.5.5.5")
+	PING_HOST2=$(uci_get_def h29k.autorate.ping_host2 "119.29.29.29")
+	# Basic IP/hostname sanitization
+	case "$PING_HOST1" in ''|*[!A-Za-z0-9.:-]*) PING_HOST1="223.5.5.5" ;; esac
+	case "$PING_HOST2" in ''|*[!A-Za-z0-9.:-]*) PING_HOST2="119.29.29.29" ;; esac
+}
+
+# ---------- Hardware & Network Discovery ----------
+
+find_fm350_usb() {
+	local dev vid pid
+	for dev in /sys/bus/usb/devices/*; do
+		[ -r "$dev/idVendor" ] && [ -r "$dev/idProduct" ] || continue
+		vid=$(cat "$dev/idVendor" 2>/dev/null)
+		pid=$(cat "$dev/idProduct" 2>/dev/null)
+		if [ "$vid" = "0e8d" ] && { [ "$pid" = "7126" ] || [ "$pid" = "7127" ]; }; then
+			printf '%s' "$dev"
+			return 0
+		fi
+	done
+	return 1
+}
+
+get_qmodem_section() {
+	uci show qmodem 2>/dev/null | awk -F'[.=]' '/=modem-device$/{print $2; exit}'
+}
+
+get_at_port() {
+	local port
+	port=$(uci show qmodem 2>/dev/null | awk -F= '/\.at_port=/{print $2; exit}' | tr -d "'\"")
+	if [ -n "$port" ] && [ -e "$port" ]; then
+		printf '%s' "$port"
+		return 0
+	fi
+	for p in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1 /dev/ttyUSB0; do
+		if [ -e "$p" ]; then
+			printf '%s' "$p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+get_wwan_if() {
+	local qsec net dev cand
+	qsec=$(get_qmodem_section)
+	if [ -n "$qsec" ]; then
+		net=$(uci -q get "qmodem.$qsec.network" 2>/dev/null)
+		if [ -n "$net" ]; then
+			dev=$(ubus call "network.interface.$net" status 2>/dev/null | jq -r '.l3_device // .device // empty' 2>/dev/null)
+			if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+				printf '%s' "$dev"
+				return 0
+			fi
+			dev=$(uci -q get "network.$net.device" 2>/dev/null)
+			if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+				printf '%s' "$dev"
+				return 0
+			fi
+		fi
+	fi
+	for cand in usb0 wwan0 wwan0_1 eth1; do
+		if [ -d "/sys/class/net/$cand" ]; then
+			printf '%s' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+wwan_has_global_ip() {
+	local iface="$1"
+	[ -n "$iface" ] || return 1
+	if ip -4 -o addr show dev "$iface" scope global 2>/dev/null | grep -q 'inet '; then
+		return 0
+	fi
+	if ip -6 -o addr show dev "$iface" scope global 2>/dev/null | grep -q 'inet6 '; then
+		return 0
+	fi
+	return 1
+}
+
+ps_has() {
+	(ps w 2>/dev/null || ps 2>/dev/null) | grep -E "$1" | grep -v grep >/dev/null 2>&1
+}
+
+# ---------- AT Port Lock-Safe Execution ----------
+
+acquire_at_lock() {
+	local retries=0 now lock_ts age
+	while ! mkdir "$AT_LOCK_DIR" 2>/dev/null; do
+		now=$(date +%s 2>/dev/null || echo 0)
+		if [ -r "$AT_LOCK_DIR/ts" ]; then
+			lock_ts=$(cat "$AT_LOCK_DIR/ts" 2>/dev/null || echo 0)
+			age=$((now - lock_ts))
+			if [ "$age" -gt 15 ]; then
+				rm -rf "$AT_LOCK_DIR" 2>/dev/null
+				continue
+			fi
+		fi
+		retries=$((retries + 1))
+		[ "$retries" -ge 8 ] && return 1
+		sleep 1
+	done
+	date +%s > "$AT_LOCK_DIR/ts" 2>/dev/null
+	echo "$$" > "$AT_LOCK_DIR/pid" 2>/dev/null
+	return 0
+}
+
+release_at_lock() {
+	rm -rf "$AT_LOCK_DIR" 2>/dev/null
+}
+
+run_at_safe() {
+	local cmd="$1" port ubus_flag="" out rc
+	command -v tom_modem >/dev/null 2>&1 || return 1
+	port=$(get_at_port) || return 1
+	acquire_at_lock || return 1
+	ps_has "ubus_at_daemon|ubus-at-daemon" && ubus_flag="-u"
+	out=$(tom_modem $ubus_flag -d "$port" -o a -c "$cmd" -t 2 2>/dev/null)
+	rc=$?
+	release_at_lock
+	printf '%s' "$out"
+	return "$rc"
+}
+
+# ---------- CPU Governor & Thermal ----------
+
+target_gov_for_scene() {
+	case "$1" in
+		gaming|turbo) printf 'performance' ;;
+		*) printf 'schedutil' ;;
+	esac
+}
+
+set_cpu_governor() {
+	local gov="$1" avail
+	[ -w "$CPUFREQ_DIR/scaling_governor" ] || return 0
+	avail=$(cat "$CPUFREQ_DIR/scaling_available_governors" 2>/dev/null)
+	case " $avail " in
+		*" $gov "*) ;;
+		*) return 0 ;;
+	esac
+	cur=$(cat "$CPUFREQ_DIR/scaling_governor" 2>/dev/null)
+	[ "$cur" = "$gov" ] || echo "$gov" > "$CPUFREQ_DIR/scaling_governor" 2>/dev/null || true
+}
+
+read_soc_temp_c() {
+	local raw=0
+	[ -r /sys/class/thermal/thermal_zone0/temp ] && raw=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+	is_uint "$raw" || raw=0
+	awk -v t="$raw" 'BEGIN { printf "%.1f", t / 1000 }'
+}
+
+parse_modem_temp_c() {
+	local raw="$1" num
+	num=$(printf '%s\n' "$raw" | tr -d '\r' | awk -F'[:, ]+' '/\+GTSENRDTEMP:/ {
+		val=$3; if (val=="") val=$2;
+		gsub(/[^0-9.\-]/, "", val);
+		if (val != "") { print val; exit }
+	}')
+	[ -n "$num" ] || return 1
+	awk -v v="$num" 'BEGIN {
+		if (v > 1000) printf "%.1f", v / 1000;
+		else if (v >= -20 && v <= 150) printf "%.1f", v;
+		else exit 1;
+	}'
+}
+
+read_modem_temp_safe() {
+	local raw res
+	raw=$(run_at_safe "AT+GTSENRDTEMP=1") || raw=""
+	res=$(parse_modem_temp_c "$raw")
+	if [ -z "$res" ]; then
+		raw=$(run_at_safe "AT+GTSENRDTEMP=0") || raw=""
+		res=$(parse_modem_temp_c "$raw")
+	fi
+	printf '%s' "$res"
+}
+
+# ---------- Dual-Color Physical LED Sync ----------
+
+set_led_netdev() {
+	local led="$1" iface="$2" path="/sys/class/leds/$1"
+	[ -d "$path" ] || return 0
+	[ -w "$path/trigger" ] && echo "netdev" > "$path/trigger" 2>/dev/null || true
+	if [ -w "$path/device_name" ]; then
+		echo "$iface" > "$path/device_name" 2>/dev/null || true
+		[ -w "$path/link" ] && echo 1 > "$path/link" 2>/dev/null || true
+		[ -w "$path/tx" ] && echo 1 > "$path/tx" 2>/dev/null || true
+		[ -w "$path/rx" ] && echo 1 > "$path/rx" 2>/dev/null || true
+	else
+		[ -w "$path/brightness" ] && echo 1 > "$path/brightness" 2>/dev/null || true
+	fi
+}
+
+set_led_off() {
+	local path="/sys/class/leds/$1"
+	[ -d "$path" ] || return 0
+	[ -w "$path/trigger" ] && echo "none" > "$path/trigger" 2>/dev/null || true
+	[ -w "$path/brightness" ] && echo 0 > "$path/brightness" 2>/dev/null || true
+}
+
+set_led_blink() {
+	local path="/sys/class/leds/$1"
+	[ -d "$path" ] || return 0
+	if [ -w "$path/trigger" ] && grep -qw "timer" "$path/trigger" 2>/dev/null; then
+		echo "timer" > "$path/trigger" 2>/dev/null || true
+		[ -w "$path/delay_on" ] && echo 500 > "$path/delay_on" 2>/dev/null || true
+		[ -w "$path/delay_off" ] && echo 500 > "$path/delay_off" 2>/dev/null || true
+	else
+		[ -w "$path/brightness" ] && echo 1 > "$path/brightness" 2>/dev/null || true
+	fi
+}
+
+sync_leds() {
+	local iface="$1" rat=""
+	if [ "$STEALTH_LED" = "1" ]; then
+		set_led_off "blue:5g"
+		set_led_off "red:4g"
+		return 0
+	fi
+	if [ -n "$iface" ] && wwan_has_global_ip "$iface"; then
+		if [ -r "$RF_CACHE_FILE" ]; then
+			rat=$(jq -r '.rat // empty' "$RF_CACHE_FILE" 2>/dev/null)
+		fi
+		case "$rat" in
+			*LTE*|*4G*|*WCDMA*|*3G*)
+				case "$rat" in
+					*NR*|*EN-DC*|*5G*)
+						set_led_netdev "blue:5g" "$iface"
+						set_led_off "red:4g"
+						;;
+					*)
+						set_led_netdev "red:4g" "$iface"
+						set_led_off "blue:5g"
+						;;
+				esac
+				;;
+			*)
+				set_led_netdev "blue:5g" "$iface"
+				set_led_off "red:4g"
+				;;
+		esac
+	else
+		set_led_off "blue:5g"
+		set_led_blink "red:4g"
+	fi
+}
+
+# ---------- CAKE Qdisc Management ----------
+
+ensure_tc_modules() {
+	local m
+	for m in sch_cake sch_ingress ifb act_mirred cls_u32; do
+		if ! grep -q "^${m} " /proc/modules 2>/dev/null; then
+			modprobe "$m" 2>/dev/null || true
+		fi
+	done
+}
+
+teardown_ingress_ifb() {
+	local iface="$1" ifb="ifb4$1"
+	[ -n "$iface" ] || return 0
+	tc qdisc del dev "$iface" ingress 2>/dev/null || true
+	if ip link show "$ifb" >/dev/null 2>&1; then
+		ip link set dev "$ifb" down 2>/dev/null || true
+		ip link delete "$ifb" type ifb 2>/dev/null || true
+	fi
+}
+
+teardown_sqm() {
+	local iface="$1"
+	[ -n "$iface" ] || iface=$(get_wwan_if) || return 0
+	tc qdisc del dev "$iface" root 2>/dev/null || true
+	teardown_ingress_ifb "$iface"
+}
+
+apply_cake_rates() {
+	local iface="$1" mode="$2" dl_k="$3" ul_k="$4" ifb="ifb4$1"
+	[ -n "$iface" ] && [ -d "/sys/class/net/$iface" ] || return 0
+
+	if [ "$mode" = "off" ]; then
+		teardown_sqm "$iface"
+		return 0
+	fi
+
+	ensure_tc_modules
+	# Stop static SQM if running so two qdisc controllers never fight
+	if [ -x /etc/init.d/sqm ] && /etc/init.d/sqm running >/dev/null 2>&1; then
+		/etc/init.d/sqm stop >/dev/null 2>&1 || true
+	fi
+
+	# Egress shaping on 5G WAN interface (low overhead, ack-filter saves 5G uplink)
+	tc qdisc replace dev "$iface" root cake \
+		bandwidth "${ul_k}Kbit" rtt 50ms diffserv4 dual-srchost nat ack-filter split-gso 2>/dev/null || true
+
+	if [ "$mode" = "both" ]; then
+		if ! ip link show "$ifb" >/dev/null 2>&1; then
+			ip link add name "$ifb" type ifb 2>/dev/null || true
+		fi
+		ip link set dev "$ifb" up 2>/dev/null || true
+		if ! tc qdisc show dev "$iface" 2>/dev/null | grep -q "ingress"; then
+			tc qdisc add dev "$iface" handle ffff: ingress 2>/dev/null || true
+			tc filter add dev "$iface" parent ffff: protocol all prio 10 u32 \
+				match u32 0 0 flowid 1:1 action mirred egress redirect dev "$ifb" 2>/dev/null || true
+		fi
+		tc qdisc replace dev "$ifb" root cake \
+			bandwidth "${dl_k}Kbit" rtt 50ms diffserv4 dual-dsthost nat wash ingress split-gso 2>/dev/null || true
+	else
+		teardown_ingress_ifb "$iface"
+	fi
+}
+
+# ---------- SmartDNS + OpenClash Coordination ----------
+
+apply_dns_and_mss() {
+	# Always ensure WAN firewall zone has MSS clamping enabled
+	if [ -f /etc/config/firewall ]; then
+		local wan_sec
+		wan_sec=$(uci show firewall 2>/dev/null | awk -F'[.=]' '/\.name='\''?wan'\''?$/{print $2; exit}')
+		if [ -n "$wan_sec" ] && [ "$(uci -q get "firewall.${wan_sec}.mtu_fix")" != "1" ]; then
+			uci -q set "firewall.${wan_sec}.mtu_fix=1"
+			uci -q commit firewall
+			/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		fi
+	fi
+
+	[ -f /etc/config/smartdns ] || return 0
+	if [ "$DNS_ACCEL" = "1" ]; then
+		local want_auto="1" cur_en cur_auto cur_port
+		ps_has "clash_meta|mihomo|/etc/openclash" && want_auto="0"
+		cur_en=$(uci -q get smartdns.@smartdns[0].enabled 2>/dev/null)
+		cur_auto=$(uci -q get smartdns.@smartdns[0].auto_set_dnsmasq 2>/dev/null)
+		cur_port=$(uci -q get smartdns.@smartdns[0].port 2>/dev/null)
+		if [ "$cur_en" != "1" ] || [ "$cur_auto" != "$want_auto" ] || [ "$cur_port" != "6053" ]; then
+			uci -q batch <<-EOF
+				set smartdns.@smartdns[0].enabled='1'
+				set smartdns.@smartdns[0].port='6053'
+				set smartdns.@smartdns[0].auto_set_dnsmasq='${want_auto}'
+				commit smartdns
+			EOF
+			[ -x /etc/init.d/smartdns ] && /etc/init.d/smartdns reload >/dev/null 2>&1 || true
+			[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		elif [ -x /etc/init.d/smartdns ] && ! /etc/init.d/smartdns running >/dev/null 2>&1; then
+			/etc/init.d/smartdns start >/dev/null 2>&1 || true
+		fi
+	else
+		if [ "$(uci -q get smartdns.@smartdns[0].enabled 2>/dev/null)" = "1" ]; then
+			uci -q set smartdns.@smartdns[0].enabled='0'
+			uci -q set smartdns.@smartdns[0].auto_set_dnsmasq='0'
+			uci -q commit smartdns
+			[ -x /etc/init.d/smartdns ] && /etc/init.d/smartdns stop >/dev/null 2>&1 || true
+			if uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -q "127.0.0.1#6053"; then
+				uci -q del_list dhcp.@dnsmasq[0].server='127.0.0.1#6053'
+				uci -q commit dhcp
+				[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+			fi
+		fi
+	fi
+}
+
+# ---------- Binary-Search DF Path MTU Discovery ----------
+
+ping_df_ok() {
+	local iface="$1" family="$2" host="$3" mtu="$4" payload
+	if [ "$family" = "ipv6" ]; then
+		payload=$((mtu - 48))
+		"$PING_BIN" -6 -I "$iface" -M do -s "$payload" -c 1 -W 1 "$host" >/dev/null 2>&1
+	else
+		payload=$((mtu - 28))
+		"$PING_BIN" -4 -I "$iface" -M do -s "$payload" -c 1 -W 1 "$host" >/dev/null 2>&1
+	fi
+}
+
+probe_mtu() {
+	load_cfg
+	local iface family="ipv4" host="" lo=1300 hi=1499 mid best=0
+	iface=$(get_wwan_if) || {
+		jq -n '{ ok: false, error: "未检测到 5G 网卡接口" }'
+		return 1
+	}
+	if ! wwan_has_global_ip "$iface"; then
+		jq -n --arg iface "$iface" '{ ok: false, iface: $iface, error: "5G 接口尚未获取公网/运营商 IP，无法探测 MTU" }'
+		return 1
+	fi
+
+	# Verify DF flag is supported (iputils-ping)
+	if ! "$PING_BIN" -h 2>&1 | grep -q -- "-M"; then
+		jq -n '{ ok: false, error: "当前 ping 不支持 -M do（请确认已安装 iputils-ping）" }'
+		return 1
+	fi
+
+	if ip -4 -o addr show dev "$iface" scope global 2>/dev/null | grep -q 'inet '; then
+		family="ipv4"
+		if "$PING_BIN" -4 -I "$iface" -c 1 -W 1 "$PING_HOST1" >/dev/null 2>&1; then
+			host="$PING_HOST1"
+		elif "$PING_BIN" -4 -I "$iface" -c 1 -W 1 "$PING_HOST2" >/dev/null 2>&1; then
+			host="$PING_HOST2"
+		fi
+	fi
+
+	if [ -z "$host" ] && ip -6 -o addr show dev "$iface" scope global 2>/dev/null | grep -q 'inet6 '; then
+		if "$PING_BIN" -6 -I "$iface" -c 1 -W 1 "2400:3200::1" >/dev/null 2>&1; then
+			family="ipv6"
+			host="2400:3200::1"
+		fi
+	fi
+
+	if [ -z "$host" ]; then
+		jq -n --arg iface "$iface" '{ ok: false, iface: $iface, error: "探测目标不可达（请检查 5G 网络连通性）" }'
+		return 1
+	fi
+
+	# Fast-path: test full 1500 MTU first
+	if ping_df_ok "$iface" "$family" "$host" 1500; then
+		best=1500
+	elif ping_df_ok "$iface" "$family" "$host" 1300; then
+		best=1300
+		while [ "$lo" -le "$hi" ]; do
+			mid=$(((lo + hi) / 2))
+			if ping_df_ok "$iface" "$family" "$host" "$mid"; then
+				best="$mid"
+				lo=$((mid + 1))
+			else
+				hi=$((mid - 1))
+			fi
+		done
+	fi
+
+	if [ "$best" -ge 1280 ]; then
+		ip link set dev "$iface" mtu "$best" 2>/dev/null || true
+		uci -q set "h29k.main.last_best_mtu=$best"
+		uci -q commit h29k
+		jq -n \
+			--arg iface "$iface" \
+			--arg family "$family" \
+			--arg host "$host" \
+			--argjson best_mtu "$best" \
+			--argjson mss_v4 "$((best - 40))" \
+			'{ ok: true, iface: $iface, family: $family, target: $host, best_mtu: $best_mtu, mss_v4: $mss_v4 }'
+		return 0
+	else
+		jq -n --arg iface "$iface" '{ ok: false, iface: $iface, error: "MTU 探测失败，保持现有 MTU 不变" }'
+		return 1
+	fi
+}
+
+# ---------- Ping RTT Helper ----------
+
+ping_rtt_tenths() {
+	local iface="$1" host="$2" out ms
+	out=$("$PING_BIN" -4 -I "$iface" -c 1 -W 1 "$host" 2>/dev/null) || return 1
+	ms=$(printf '%s\n' "$out" | awk -F'time=' 'NF>1 {split($2,a," "); print a[1]; exit}')
+	[ -n "$ms" ] || return 1
+	awk -v m="$ms" 'BEGIN { printf "%d", m * 10 + 0.5 }'
+}
+
+# ---------- State JSON Writer (tmpfs only, atomic mv) ----------
+
+write_state_json() {
+	local iface="$1" active="$2" cur_dl="$3" cur_ul="$4" base_t="$5" last_t="$6" delta_t="$7" \
+	      rx_kbps="$8" tx_kbps="$9" soc_t="${10}" modem_t="${11}" throttled="${12}" \
+	      fcc_ok="${13}" heal_cnt="${14}" last_heal="${15}"
+	local b_ms l_ms d_ms thr_bool fcc_bool act_bool now
+	now=$(date +%s 2>/dev/null || echo 0)
+	b_ms=$(awk -v t="${base_t:-0}" 'BEGIN { printf "%.1f", t / 10 }')
+	l_ms=$(awk -v t="${last_t:-0}" 'BEGIN { printf "%.1f", t / 10 }')
+	d_ms=$(awk -v t="${delta_t:-0}" 'BEGIN { printf "%.1f", t / 10 }')
+	[ "$throttled" = "1" ] && thr_bool="true" || thr_bool="false"
+	[ "$fcc_ok" = "1" ] && fcc_bool="true" || fcc_bool="false"
+	[ "$active" = "1" ] && act_bool="true" || act_bool="false"
+
+	jq -n \
+		--argjson updated_at "$now" \
+		--arg scene "$SCENE" \
+		--arg iface "${iface:-none}" \
+		--arg autorate_mode "$AR_MODE" \
+		--argjson autorate_active "$act_bool" \
+		--argjson cur_dl_kbps "${cur_dl:-0}" \
+		--argjson cur_ul_kbps "${cur_ul:-0}" \
+		--arg base_rtt_ms "$b_ms" \
+		--arg last_rtt_ms "$l_ms" \
+		--arg delta_rtt_ms "$d_ms" \
+		--argjson rx_kbps "${rx_kbps:-0}" \
+		--argjson tx_kbps "${tx_kbps:-0}" \
+		--arg soc_temp_c "${soc_t:-0}" \
+		--arg modem_temp_c "${modem_t:-}" \
+		--argjson thermal_throttled "$thr_bool" \
+		--argjson fcc_unlocked "$fcc_bool" \
+		--argjson heal_count "${heal_cnt:-0}" \
+		--arg last_heal_action "${last_heal:-}" \
+		'{
+			updated_at: $updated_at,
+			scene: $scene,
+			iface: $iface,
+			autorate_mode: $autorate_mode,
+			autorate_active: $autorate_active,
+			cur_dl_kbps: $cur_dl_kbps,
+			cur_ul_kbps: $cur_ul_kbps,
+			base_rtt_ms: $base_rtt_ms,
+			last_rtt_ms: $last_rtt_ms,
+			delta_rtt_ms: $delta_rtt_ms,
+			rx_kbps: $rx_kbps,
+			tx_kbps: $tx_kbps,
+			soc_temp_c: $soc_temp_c,
+			modem_temp_c: $modem_t,
+			thermal_throttled: $thermal_throttled,
+			fcc_unlocked: $fcc_unlocked,
+			heal_count: $heal_count,
+			last_heal_action: $last_heal_action
+		}' > "${STATE_FILE}.tmp" 2>/dev/null && mv -f "${STATE_FILE}.tmp" "$STATE_FILE" 2>/dev/null
+}
+
+# ---------- Apply & Scene Commands ----------
+
+cmd_apply() {
+	load_cfg
+	local iface gov
+	iface=$(get_wwan_if) || iface=""
+	gov=$(target_gov_for_scene "$SCENE")
+	# Do not override governor if thermal guard currently throttled
+	if [ "$THERMAL_GUARD" = "1" ] && [ -r "$STATE_FILE" ] && [ "$(jq -r '.thermal_throttled // false' "$STATE_FILE" 2>/dev/null)" = "true" ]; then
+		gov="schedutil"
+	fi
+	set_cpu_governor "$gov"
+	[ -n "$iface" ] && apply_cake_rates "$iface" "$AR_MODE" "$BASE_DL" "$BASE_UL"
+	apply_dns_and_mss
+	if [ -n "$iface" ] && [ "$CUSTOM_MTU" -ge 1280 ]; then
+		ip link set dev "$iface" mtu "$CUSTOM_MTU" 2>/dev/null || true
+	fi
+	sync_leds "$iface"
+}
+
+cmd_set_scene() {
+	local target="$1"
+	case "$target" in
+		gaming)
+			uci -q batch <<-EOF
+				set h29k.main.scene='gaming'
+				set h29k.main.stealth_led='0'
+				set h29k.autorate.mode='both'
+				set h29k.autorate.max_delta_ms='22'
+				commit h29k
+			EOF
+			;;
+		balanced)
+			uci -q batch <<-EOF
+				set h29k.main.scene='balanced'
+				set h29k.main.stealth_led='0'
+				set h29k.autorate.mode='ul_only'
+				set h29k.autorate.max_delta_ms='35'
+				commit h29k
+			EOF
+			;;
+		turbo)
+			uci -q batch <<-EOF
+				set h29k.main.scene='turbo'
+				set h29k.main.stealth_led='0'
+				set h29k.autorate.mode='off'
+				commit h29k
+			EOF
+			;;
+		eco)
+			uci -q batch <<-EOF
+				set h29k.main.scene='eco'
+				set h29k.main.stealth_led='1'
+				set h29k.autorate.mode='off'
+				commit h29k
+			EOF
+			;;
+		*)
+			jq -n --arg s "$target" '{ ok: false, error: ("不支持的情景模式: " + $s) }'
+			return 1
+			;;
+	esac
+	cmd_apply
+	if [ -r "$PID_FILE" ]; then
+		pid=$(cat "$PID_FILE" 2>/dev/null)
+		[ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null || true
+	fi
+	jq -n --arg scene "$target" '{ ok: true, scene: $scene }'
+}
+
+# ---------- 8-Point One-Click Health Check ----------
+
+cmd_health_check() {
+	load_cfg
+	local score=100 items="[]" iface="" usb_dev="" pwr_ctrl="unknown"
+	local soc_t modem_t gov cur_khz max_khz cur_mhz max_mhz
+	local fcc_done="0" rat="" rsrp="" sinr="" ca_info=""
+	local ping_out="" avg_ms="N/A" loss_pct="100" mtu="0" mtu_fix="0" fullcone="0" upnp_on="0"
+	local cake_ok="0" smartdns_on="0" oc_on="0" rps_val="" irq_eth="" irq_xhci=""
+	local aff_eth="" aff_xhci=""
+
+	add_item() {
+		local name="$1" st="$2" detail="$3" advice="$4" pen="${5:-0}"
+		score=$((score - pen))
+		items=$(printf '%s' "$items" | jq --arg n "$name" --arg s "$st" --arg d "$detail" --arg a "$advice" \
+			'. + [{name:$n, status:$s, detail:$d, advice:$a}]')
+	}
+
+	iface=$(get_wwan_if) || iface=""
+	usb_dev=$(find_fm350_usb) || usb_dev=""
+	soc_t=$(read_soc_temp_c)
+	[ -r "$STATE_FILE" ] && modem_t=$(jq -r '.modem_temp_c // empty' "$STATE_FILE" 2>/dev/null)
+	[ -r "$STATE_FILE" ] && [ "$(jq -r '.fcc_unlocked // false' "$STATE_FILE" 2>/dev/null)" = "true" ] && fcc_done="1"
+	[ -f "$FCC_DONE_FILE" ] && fcc_done="1"
+
+	# 1. Dual thermal & CPU freq
+	gov=$(cat "$CPUFREQ_DIR/scaling_governor" 2>/dev/null || echo "unknown")
+	cur_khz=$(cat "$CPUFREQ_DIR/scaling_cur_freq" 2>/dev/null || echo "0")
+	max_khz=$(cat "$CPUFREQ_DIR/scaling_max_freq" 2>/dev/null || echo "0")
+	cur_mhz=$((cur_khz / 1000))
+	max_mhz=$((max_khz / 1000))
+	soc_int=${soc_t%%.*}
+	is_uint "$soc_int" || soc_int=0
+	if [ "$soc_int" -ge "$THERMAL_LIMIT" ]; then
+		add_item "双温控与 CPU 频率" "warn" "SoC ${soc_t}°C / 模组 ${modem_t:-N/A}°C · ${cur_mhz}/${max_mhz}MHz (${gov})" "温度接近阈值，建议改善散热" 10
+	elif [ "$soc_int" -ge $((THERMAL_LIMIT - 8)) ]; then
+		add_item "双温控与 CPU 频率" "warn" "SoC ${soc_t}°C / 模组 ${modem_t:-N/A}°C · ${cur_mhz}/${max_mhz}MHz (${gov})" "温度偏高，可切换智能均衡模式" 5
+	else
+		add_item "双温控与 CPU 频率" "ok" "SoC ${soc_t}°C / 模组 ${modem_t:-N/A}°C · ${cur_mhz}/${max_mhz}MHz (${gov})" "散热与主频状态正常" 0
+	fi
+
+	# 2. FM350-GL USB 3.0 & autosuspend & FCC
+	if [ -n "$usb_dev" ]; then
+		[ -r "$usb_dev/power/control" ] && pwr_ctrl=$(cat "$usb_dev/power/control" 2>/dev/null)
+		if [ "$pwr_ctrl" = "on" ] && [ "$fcc_done" = "1" ]; then
+			add_item "FM350-GL 硬件链路" "ok" "已枚举 · 防休眠(ON) · FCC已解锁" "USB 电源与发射功率均处于最佳状态" 0
+		elif [ "$pwr_ctrl" = "on" ]; then
+			add_item "FM350-GL 硬件链路" "warn" "已枚举 · 防休眠(ON) · FCC待解锁" "可在控制台开启或点击解锁 FCC 功率" 5
+		else
+			add_item "FM350-GL 硬件链路" "warn" "已枚举 · power/control=${pwr_ctrl}" "建议保持防休眠 ON 防止 5G 断流" 8
+		fi
+	else
+		add_item "FM350-GL 硬件链路" "err" "未检测到 0e8d:7126/7127 USB 设备" "请检查模组供电或点击软复位 5G 模组" 20
+	fi
+
+	# 3. 5G RAT, signal & CA
+	if [ -r "$RF_CACHE_FILE" ]; then
+		rat=$(jq -r '.rat // empty' "$RF_CACHE_FILE" 2>/dev/null)
+		rsrp=$(jq -r '.rsrp // empty' "$RF_CACHE_FILE" 2>/dev/null)
+		sinr=$(jq -r '.sinr // empty' "$RF_CACHE_FILE" 2>/dev/null)
+		ca_info=$(jq -r '.ca_summary // empty' "$RF_CACHE_FILE" 2>/dev/null)
+	fi
+	if [ -n "$rat" ]; then
+		rsrp_num=$(printf '%s' "$rsrp" | tr -d ' dBm' | cut -d'.' -f1)
+		if [ -n "$rsrp_num" ] && [ "$rsrp_num" -lt -108 ] 2>/dev/null; then
+			add_item "5G 射频信号与 CA" "warn" "${rat} · RSRP ${rsrp} · SINR ${sinr:-N/A} · ${ca_info:-单载波}" "信号偏弱，可尝试调整天线或锁定强频段" 8
+		else
+			add_item "5G 射频信号与 CA" "ok" "${rat} · RSRP ${rsrp:-N/A} · SINR ${sinr:-N/A} · ${ca_info:-单载波}" "射频信号状态良好" 0
+		fi
+	else
+		add_item "5G 射频信号与 CA" "warn" "暂无射频缓存数据" "请点击射频卡片中的“刷新射频”采集" 5
+	fi
+
+	# 4. Data path connectivity & latency
+	if [ -n "$iface" ] && wwan_has_global_ip "$iface"; then
+		ping_out=$("$PING_BIN" -4 -I "$iface" -c 3 -i 0.2 -W 1 "$PING_HOST1" 2>/dev/null) || true
+		loss_pct=$(printf '%s\n' "$ping_out" | awk -F',' '/packet loss/ {gsub(/[^0-9]/,"",$3); print $3; exit}')
+		avg_ms=$(printf '%s\n' "$ping_out" | awk -F'/' '/rtt|round-trip/ {print $5; exit}')
+		is_uint "$loss_pct" || loss_pct=100
+		if [ "$loss_pct" = "0" ] && [ -n "$avg_ms" ]; then
+			avg_int=${avg_ms%%.*}
+			if [ "$avg_int" -le 60 ] 2>/dev/null; then
+				add_item "5G 连通性与延迟" "ok" "丢包 0% · 平均延迟 ${avg_ms} ms (${PING_HOST1})" "链路延迟优秀" 0
+			else
+				add_item "5G 连通性与延迟" "warn" "丢包 0% · 平均延迟 ${avg_ms} ms (${PING_HOST1})" "延迟略高，建议开启电竞模式或锁 5G SA" 5
+			fi
+		elif [ "$loss_pct" -lt 100 ]; then
+			add_item "5G 连通性与延迟" "warn" "丢包 ${loss_pct}% · 平均延迟 ${avg_ms:-N/A} ms" "出现丢包，建议检查信号或启用三级自愈" 12
+		else
+			add_item "5G 连通性与延迟" "err" "探测 ${PING_HOST1} 100% 丢包" "请检查流量卡套餐或执行软复位" 20
+		fi
+	else
+		add_item "5G 连通性与延迟" "err" "5G 接口未在线或未获取 IP" "请确认 SIM 卡已插好且 QModem 拨号正常" 25
+	fi
+
+	# 5. MTU, MSS, NAT1, UPnP
+	[ -n "$iface" ] && [ -r "/sys/class/net/$iface/mtu" ] && mtu=$(cat "/sys/class/net/$iface/mtu" 2>/dev/null)
+	mtu_fix=$(uci -q get firewall.@zone[1].mtu_fix 2>/dev/null || echo "0")
+	fullcone=$(uci -q get firewall.@defaults[0].fullcone 2>/dev/null || echo "0")
+	/etc/init.d/miniupnpd running >/dev/null 2>&1 && upnp_on="1"
+	if [ "$fullcone" = "1" ] && [ "$mtu_fix" = "1" ] && [ "$upnp_on" = "1" ]; then
+		add_item "MTU / NAT1 / UPnP" "ok" "MTU=${mtu} · MSS钳制=开 · NAT1=开 · UPnP=运行中" "联机与传输协议栈配置完善" 0
+	else
+		add_item "MTU / NAT1 / UPnP" "warn" "MTU=${mtu} · MSS=${mtu_fix} · NAT1=${fullcone} · UPnP=${upnp_on}" "部分联机或分片优化未开启" 6
+	fi
+
+	# 6. Adaptive CAKE
+	if [ "$AR_MODE" = "off" ]; then
+		add_item "自适应 CAKE 流控" "ok" "已按模式关闭 (${SCENE}) · 零流控开销" "如需压制满载跳 ping 可切到均衡或电竞模式" 0
+	elif [ -n "$iface" ] && tc qdisc show dev "$iface" 2>/dev/null | grep -q "cake"; then
+		if [ "$AR_MODE" = "both" ]; then
+			add_item "自适应 CAKE 流控" "ok" "双向动态 CAKE 运行中 (IFB+Egress)" "全方向抗缓冲膨胀已启用" 0
+		else
+			add_item "自适应 CAKE 流控" "ok" "低开销上行动态 CAKE 运行中 (下行直通)" "兼顾高带宽与低延迟抖动" 0
+		fi
+	else
+		add_item "自适应 CAKE 流控" "warn" "配置为 ${AR_MODE}，但未检测到生效 qdisc" "点击保存应用或切换情景模式可立即重建" 6
+	fi
+
+	# 7. SmartDNS + OpenClash
+	/etc/init.d/smartdns running >/dev/null 2>&1 && smartdns_on="1"
+	ps_has "clash_meta|mihomo|/etc/openclash" && oc_on="1"
+	if [ "$smartdns_on" = "1" ] && [ "$oc_on" = "1" ]; then
+		add_item "DNS 智能加速协同" "ok" "SmartDNS(:6053) + OpenClash 协同运行中" "并发优选与代理分流互不冲突" 0
+	elif [ "$smartdns_on" = "1" ]; then
+		add_item "DNS 智能加速协同" "ok" "SmartDNS(:6053) 并发优选已接管" "乐观缓存与测速优选生效中" 0
+	else
+		add_item "DNS 智能加速协同" "warn" "SmartDNS 未运行 (OpenClash=${oc_on})" "开启 DNS 加速可提升网页/App 首包速度" 5
+	fi
+
+	# 8. SMP affinity & 4-core RPS
+	[ -n "$iface" ] && rps_val=$(cat "/sys/class/net/$iface/queues/rx-0/rps_cpus" 2>/dev/null || echo "")
+	irq_eth=$(awk -F: '/eth0$/ {gsub(/ /, "", $1); print $1; exit}' /proc/interrupts 2>/dev/null)
+	irq_xhci=$(awk -F: '/xhci-hcd:usb[0-9]+$/ {gsub(/ /, "", $1); print $1; exit}' /proc/interrupts 2>/dev/null)
+	[ -n "$irq_eth" ] && [ -r "/proc/irq/$irq_eth/smp_affinity" ] && aff_eth=$(cat "/proc/irq/$irq_eth/smp_affinity" 2>/dev/null)
+	[ -n "$irq_xhci" ] && [ -r "/proc/irq/$irq_xhci/smp_affinity" ] && aff_xhci=$(cat "/proc/irq/$irq_xhci/smp_affinity" 2>/dev/null)
+	if [ "$rps_val" = "f" ] || [ "$rps_val" = "0f" ]; then
+		add_item "四核中断与 RPS 加速" "ok" "RPS=${rps_val} · eth0=${aff_eth:-?} · xhci=${aff_xhci:-?}" "四核均衡转发已生效" 0
+	else
+		add_item "四核中断与 RPS 加速" "warn" "RPS=${rps_val:-未就绪} · eth0=${aff_eth:-?} · xhci=${aff_xhci:-?}" "5G 接口上线后将自动应用四核 RPS" 4
+	fi
+
+	[ "$score" -lt 0 ] && score=0
+	local grade="优秀"
+	[ "$score" -lt 90 ] && grade="良好"
+	[ "$score" -lt 70 ] && grade="需优化"
+	[ "$score" -lt 50 ] && grade="异常"
+
+	jq -n \
+		--argjson score "$score" \
+		--arg grade "$grade" \
+		--argjson checked_at "$(date +%s 2>/dev/null || echo 0)" \
+		--argjson items "$items" \
+		'{ score: $score, grade: $grade, checked_at: $checked_at, items: $items }'
+}
+
+# ---------- Idle-Aware Daemon Loop ----------
+
+cmd_daemon() {
+	echo "$$" > "$PID_FILE"
+	RELOAD_CFG=0
+	trap 'RELOAD_CFG=1' USR1
+	trap 'rm -f "$PID_FILE"; exit 0' TERM INT EXIT
+
+	load_cfg
+	local iface="" cur_dl="$BASE_DL" cur_ul="$BASE_UL" base_rtt_t=0 last_rtt_t=0 delta_rtt_t=0
+	local last_rx=0 last_tx=0 last_ts=0 last_hk=0 last_hk_rx=0
+	local fail_count=0 heal_count=0 last_heal_ts=0 last_heal_action=""
+	local thermal_throttled=0 fcc_unlocked=0 modem_temp_c="" soc_temp_c="0.0"
+	local active_shaping=0 last_iface=""
+	[ -f "$FCC_DONE_FILE" ] && fcc_unlocked=1
+
+	while true; do
+		if [ "$RELOAD_CFG" = "1" ]; then
+			RELOAD_CFG=0
+			load_cfg
+			cur_dl=$(clamp_int "$cur_dl" "$MIN_DL" "$MAX_DL")
+			cur_ul=$(clamp_int "$cur_ul" "$MIN_UL" "$MAX_UL")
+			[ "$AR_MODE" = "off" ] && active_shaping=0
+			last_hk=0
+		fi
+
+		local now rx_bytes=0 tx_bytes=0 rx_kbps=0 tx_kbps=0 dt=0 sleep_sec=5 is_idle=1
+		now=$(date +%s 2>/dev/null || echo 0)
+		iface=$(get_wwan_if) || iface=""
+
+		if [ -n "$iface" ] && [ -r "/sys/class/net/$iface/statistics/rx_bytes" ]; then
+			rx_bytes=$(cat "/sys/class/net/$iface/statistics/rx_bytes" 2>/dev/null || echo 0)
+			tx_bytes=$(cat "/sys/class/net/$iface/statistics/tx_bytes" 2>/dev/null || echo 0)
+			is_uint "$rx_bytes" || rx_bytes=0
+			is_uint "$tx_bytes" || tx_bytes=0
+			if [ "$iface" = "$last_iface" ] && [ "$last_ts" -gt 0 ] && [ "$now" -gt "$last_ts" ] && [ "$rx_bytes" -ge "$last_rx" ] && [ "$tx_bytes" -ge "$last_tx" ]; then
+				dt=$((now - last_ts))
+				rx_kbps=$(((rx_bytes - last_rx) * 8 / dt / 1000))
+				tx_kbps=$(((tx_bytes - last_tx) * 8 / dt / 1000))
+			fi
+			last_rx="$rx_bytes"
+			last_tx="$tx_bytes"
+			last_ts="$now"
+			last_iface="$iface"
+		else
+			last_iface=""
+			last_ts=0
+		fi
+
+		# --- Fast Adaptive CAKE Loop (0 pings when idle) ---
+		if [ "$AR_MODE" != "off" ] && [ -n "$iface" ] && wwan_has_global_ip "$iface"; then
+			if [ "$active_shaping" = "0" ]; then
+				apply_cake_rates "$iface" "$AR_MODE" "$cur_dl" "$cur_ul"
+				active_shaping=1
+			fi
+			if [ "$rx_kbps" -ge 1500 ] || [ "$tx_kbps" -ge 500 ]; then
+				is_idle=0
+				sleep_sec=2
+				local rtt_t="" max_d_t=$((MAX_DELTA_MS * 10)) half_d_t=$((MAX_DELTA_MS * 5))
+				local changed=0 new_dl="$cur_dl" new_ul="$cur_ul"
+				if rtt_t=$(ping_rtt_tenths "$iface" "$PING_HOST1") || rtt_t=$(ping_rtt_tenths "$iface" "$PING_HOST2"); then
+					last_rtt_t="$rtt_t"
+					if [ "$base_rtt_t" -eq 0 ] || [ "$rtt_t" -lt "$base_rtt_t" ]; then
+						base_rtt_t="$rtt_t"
+					else
+						base_rtt_t=$(((base_rtt_t * 99 + rtt_t) / 100))
+					fi
+					delta_rtt_t=$((rtt_t - base_rtt_t))
+					[ "$delta_rtt_t" -lt 0 ] && delta_rtt_t=0
+
+					if [ "$delta_rtt_t" -gt "$max_d_t" ]; then
+						new_ul=$(clamp_int $((cur_ul * 85 / 100)) "$MIN_UL" "$MAX_UL")
+						[ "$AR_MODE" = "both" ] && new_dl=$(clamp_int $((cur_dl * 85 / 100)) "$MIN_DL" "$MAX_DL")
+						changed=1
+					elif [ "$delta_rtt_t" -lt "$half_d_t" ]; then
+						if [ "$tx_kbps" -gt $((cur_ul * 60 / 100)) ]; then
+							new_ul=$(clamp_int $((cur_ul * 108 / 100)) "$MIN_UL" "$MAX_UL")
+							[ "$new_ul" != "$cur_ul" ] && changed=1
+						fi
+						if [ "$AR_MODE" = "both" ] && [ "$rx_kbps" -gt $((cur_dl * 60 / 100)) ]; then
+							new_dl=$(clamp_int $((cur_dl * 108 / 100)) "$MIN_DL" "$MAX_DL")
+							[ "$new_dl" != "$cur_dl" ] && changed=1
+						fi
+					fi
+				else
+					# Ping timed out under active load -> back off 15%
+					new_ul=$(clamp_int $((cur_ul * 85 / 100)) "$MIN_UL" "$MAX_UL")
+					[ "$AR_MODE" = "both" ] && new_dl=$(clamp_int $((cur_dl * 85 / 100)) "$MIN_DL" "$MAX_DL")
+					delta_rtt_t="$max_d_t"
+					changed=1
+				fi
+
+				if [ "$changed" = "1" ]; then
+					cur_ul="$new_ul"
+					cur_dl="$new_dl"
+					apply_cake_rates "$iface" "$AR_MODE" "$cur_dl" "$cur_ul"
+				fi
+				write_state_json "$iface" "$active_shaping" "$cur_dl" "$cur_ul" "$base_rtt_t" "$last_rtt_t" "$delta_rtt_t" \
+					"$rx_kbps" "$tx_kbps" "$soc_temp_c" "$modem_temp_c" "$thermal_throttled" "$fcc_unlocked" "$heal_count" "$last_heal_action"
+			else
+				# Idle: gently decay rates back toward base in memory, 0 pings, 0 tc calls
+				if [ "$cur_ul" -lt "$BASE_UL" ]; then
+					cur_ul=$((cur_ul + (BASE_UL - cur_ul) / 4 + 1))
+					[ "$cur_ul" -gt "$BASE_UL" ] && cur_ul="$BASE_UL"
+				elif [ "$cur_ul" -gt "$BASE_UL" ]; then
+					cur_ul=$((cur_ul - (cur_ul - BASE_UL) / 4 - 1))
+					[ "$cur_ul" -lt "$BASE_UL" ] && cur_ul="$BASE_UL"
+				fi
+				if [ "$cur_dl" -lt "$BASE_DL" ]; then
+					cur_dl=$((cur_dl + (BASE_DL - cur_dl) / 4 + 1))
+					[ "$cur_dl" -gt "$BASE_DL" ] && cur_dl="$BASE_DL"
+				elif [ "$cur_dl" -gt "$BASE_DL" ]; then
+					cur_dl=$((cur_dl - (cur_dl - BASE_DL) / 4 - 1))
+					[ "$cur_dl" -lt "$BASE_DL" ] && cur_dl="$BASE_DL"
+				fi
+			fi
+		else
+			active_shaping=0
+		fi
+
+		# --- 45-Second Slow Housekeeping Tick ---
+		if [ $((now - last_hk)) -ge 45 ]; then
+			last_hk="$now"
+			soc_temp_c=$(read_soc_temp_c)
+			local soc_int=${soc_temp_c%%.*}
+			is_uint "$soc_int" || soc_int=0
+
+			if find_fm350_usb >/dev/null 2>&1; then
+				# One-time FCC unlock per boot
+				if [ "$FCC_UNLOCK" = "1" ] && [ ! -f "$FCC_DONE_FILE" ]; then
+					if run_at_safe "AT+GTFCCLOCKMODE=0" | grep -qi "OK"; then
+						touch "$FCC_DONE_FILE"
+						fcc_unlocked=1
+						logger -t h29k-5g-guardian "FM350-GL FCC lock disabled (AT+GTFCCLOCKMODE=0)"
+					fi
+				fi
+
+				# One-time auto MTU / custom MTU per interface bringup
+				if [ -n "$iface" ] && wwan_has_global_ip "$iface" && [ ! -f "/tmp/run/h29k_mtu_done_$iface" ]; then
+					if [ "$CUSTOM_MTU" -ge 1280 ]; then
+						ip link set dev "$iface" mtu "$CUSTOM_MTU" 2>/dev/null || true
+						touch "/tmp/run/h29k_mtu_done_$iface"
+					elif [ "$AUTO_MTU" = "1" ]; then
+						probe_mtu >/dev/null 2>&1 && touch "/tmp/run/h29k_mtu_done_$iface"
+					fi
+				fi
+
+				# Modem temp query (non-blocking, skips if AT lock busy)
+				local mt
+				mt=$(read_modem_temp_safe)
+				[ -n "$mt" ] && modem_temp_c="$mt"
+			fi
+
+			# Dual-thermal hardware protection
+			local m_int=0
+			if [ -n "$modem_temp_c" ]; then
+				m_int=${modem_temp_c%%.*}
+				is_uint "$m_int" || m_int=0
+			fi
+			if [ "$THERMAL_GUARD" = "1" ]; then
+				if [ "$soc_int" -ge "$THERMAL_LIMIT" ] || [ "$m_int" -ge "$THERMAL_LIMIT" ]; then
+					if [ "$thermal_throttled" = "0" ]; then
+						thermal_throttled=1
+						set_cpu_governor "schedutil"
+						[ "$m_int" -ge "$THERMAL_LIMIT" ] && run_at_safe "AT+GTTHERMAL=1" >/dev/null 2>&1 || true
+						logger -t h29k-5g-guardian "Thermal guard active: SoC=${soc_temp_c}C Modem=${modem_temp_c}C"
+					fi
+				elif [ "$thermal_throttled" = "1" ] && [ "$soc_int" -le $((THERMAL_LIMIT - 8)) ] && [ "$m_int" -le $((THERMAL_LIMIT - 8)) ]; then
+					thermal_throttled=0
+					set_cpu_governor "$(target_gov_for_scene "$SCENE")"
+					logger -t h29k-5g-guardian "Thermal guard cleared: SoC=${soc_temp_c}C Modem=${modem_temp_c}C"
+				fi
+			fi
+
+			# Physical LED sync (blue:5g / red:4g / stealth)
+			sync_leds "$iface"
+
+			# 3-Stage Non-Disruptive 5G Self-Healing Watchdog
+			if [ "$WATCHDOG" = "1" ] && find_fm350_usb >/dev/null 2>&1; then
+				local rx_grew=0 healthy=0
+				if [ -n "$iface" ] && wwan_has_global_ip "$iface"; then
+					if [ "$last_hk_rx" -gt 0 ] && [ "$rx_bytes" -gt $((last_hk_rx + 2048)) ]; then
+						rx_grew=1
+						healthy=1
+					else
+						if "$PING_BIN" -4 -I "$iface" -c 1 -W 2 "$PING_HOST1" >/dev/null 2>&1 || \
+						   "$PING_BIN" -4 -I "$iface" -c 1 -W 2 "$PING_HOST2" >/dev/null 2>&1 || \
+						   "$PING_BIN" -6 -I "$iface" -c 1 -W 2 "2400:3200::1" >/dev/null 2>&1; then
+							healthy=1
+						fi
+					fi
+				fi
+				last_hk_rx="$rx_bytes"
+
+				if [ "$healthy" = "1" ]; then
+					fail_count=0
+				else
+					fail_count=$((fail_count + 1))
+					if [ "$fail_count" -eq 2 ]; then
+						heal_count=$((heal_count + 1))
+						last_heal_action="Stage1: 重拨 5G 接口 ($(date +%H:%M))"
+						logger -t h29k-5g-guardian "$last_heal_action"
+						local reloaded=0 s
+						for s in $(uci show network 2>/dev/null | awk -F'[.=]' '/(device|ifname)=.*(usb0|wwan0)/{print $2}' | sort -u); do
+							ifup "$s" >/dev/null 2>&1 && reloaded=1
+						done
+						[ "$reloaded" = "0" ] && [ -x /etc/init.d/qmodem_network ] && /etc/init.d/qmodem_network reload >/dev/null 2>&1 || true
+					elif [ "$fail_count" -eq 4 ]; then
+						heal_count=$((heal_count + 1))
+						last_heal_action="Stage2: 射频重注 AT+CFUN=0/1 ($(date +%H:%M))"
+						logger -t h29k-5g-guardian "$last_heal_action"
+						run_at_safe "AT+CFUN=0" >/dev/null 2>&1 || true
+						sleep 2
+						run_at_safe "AT+CFUN=1" >/dev/null 2>&1 || true
+					elif [ "$fail_count" -ge 6 ] && [ $((now - last_heal_ts)) -ge 600 ]; then
+						last_heal_ts="$now"
+						heal_count=$((heal_count + 1))
+						fail_count=0
+						last_heal_action="Stage3: USB/GPIO 软复位 ($(date +%H:%M))"
+						logger -t h29k-5g-guardian "$last_heal_action"
+						/usr/bin/fm350-reset >/dev/null 2>&1 || true
+						rm -f "$FCC_DONE_FILE" "/tmp/run/h29k_mtu_done_$iface" 2>/dev/null
+						fcc_unlocked=0
+					fi
+				fi
+			fi
+
+			write_state_json "$iface" "$active_shaping" "$cur_dl" "$cur_ul" "$base_rtt_t" "$last_rtt_t" "$delta_rtt_t" \
+				"$rx_kbps" "$tx_kbps" "$soc_temp_c" "$modem_temp_c" "$thermal_throttled" "$fcc_unlocked" "$heal_count" "$last_heal_action"
+		fi
+
+		sleep "$sleep_sec"
+	done
+}
+
+# ---------- Dispatch ----------
+
+case "$1" in
+	daemon)
+		cmd_daemon
+		;;
+	apply)
+		cmd_apply
+		;;
+	teardown_sqm)
+		teardown_sqm "$2"
+		;;
+	probe_mtu)
+		probe_mtu
+		;;
+	set_scene)
+		cmd_set_scene "$2"
+		;;
+	health_check)
+		cmd_health_check
+		;;
+	*)
+		echo "Usage: $0 {daemon|apply|teardown_sqm|probe_mtu|set_scene <gaming|balanced|turbo|eco>|health_check}"
+		exit 1
+		;;
+esac

@@ -125,10 +125,11 @@ jobs:
           - **SHA256**：\`$SHA\`
 
           ### 核心亮点
-          - **定制 H29K 5G 控制台 & Obsidian 深空玻璃 UI**：状态页置顶专属 5G 驾驶舱（实时 5G 上下行速率、IPv4/IPv6、RK3528 核心温度、内存/存储、FM350-GL 链路状态、核心服务监控、一键软复位 5G 模组、高频功能直达）
-          - **H29K 底层硬件适配**：恢复板载 ST7789V 屏幕驱动、物理 \`blue:5g\` 指示灯自动联动 \`usb0\` 流量、硬件级 \`fm350-reset\`（USB + \`rfkill-modem\` GPIO 复位）、四核精准中断绑核（\`eth0\`→CPU2 / \`xhci-hcd\`→CPU3）+ 4 核 RPS、原厂 \`hinlink,h29k\` 升级兼容
-          - **FM350-GL-00 (F27) 专项优化**：QModem 最新 \`PDP=0\` 适配、F27 中文快捷 AT 面板、USB 防休眠锁定、BBR + \`fq_codel\` / CAKE SQM 抗延迟
-          - **全功能实用套件**：OpenClash (预置 Mihomo ARM64 核心) · 设备/月度流量统计 (nlbwmon / vnStat2) · 断网自愈 (Watchcat) · 多线热备 (MWAN3) · Lucky (IPv6 DDNS/反代/SSL) · ZeroTier & Tailscale 异地组网 · 网页终端 (ttyd) · 文件管理 · Samba4 + USB/TF 自动挂载轻 NAS · UPnP / WOL / 定时重启
+          - **H29K 5G 智能引擎（\`h29k-5g-guardian\`）**：空闲零开销自适应 CAKE（空闲 0 ping / 0 \`tc\` 调用，负载动态压制 Bufferbloat）、四场景一键切换（电竞低延迟 / 智能均衡 / 狂暴极速 / 夜间静默，联动 CPU 调速器与 \`blue:5g\` / \`red:4g\` 状态灯）、一次性 DF 路径 MTU 自动探测（\`iputils-ping\`）、FCC 自动解锁、RK3528 + FM350-GL 双温控降频保护、三段式无感断网看门狗
+          - **定制 H29K 5G 控制台 & MaoFan v1.3.4 默认主题**：深度适配 FM350-GL（\`rndis_host\`/\`usb0\`）并保留 Argon 备选主题；置顶 5G 驾驶舱支持一键 8 项智能体检、RF/CA/RSRP/SINR/RSRQ 信号面板、NR 频段与 PCI/ARFCN 锁小区、QCI/5QI 与签约 AMBR 查询、双温控遥测、一键软复位 5G 模组与高级引擎调参
+          - **DNS 与网络加速**：预置 SmartDNS（纯 C 无 Rust 轻量构建，端口 \`6053\`，预配阿里/腾讯 DNS+DoH、预取与乐观缓存）并与 OpenClash 自动联动；FullCone NAT1 + 默认启用自动 UPnP/NAT-PMP（兼容 5G CGNAT）；WAN \`mtu_fix='1'\` + BBR + \`fq_codel\` + 原生 \`packet_steering='2'\` 多核分流
+          - **H29K 底层硬件适配**：ST7789V 屏幕驱动、\`blue:5g\`/\`red:4g\` 指示灯、硬件级 \`fm350-reset\`（USB + \`rfkill-modem\` GPIO）、定向 SMP 绑核 + 4 核 RPS、原厂 \`hinlink,h29k\` 升级兼容，以及 RK3528 MiniLoader 线刷引导支持
+          - **全功能实用套件**：OpenClash (Mihomo ARM64 核心) · SmartDNS · 蒲公英组网 (PgyVPN) · 网易 UU / 远程唤醒 · Lucky · ZeroTier & Tailscale · 流量统计 (nlbwmon / vnStat2) · 断网自愈 (Watchcat，默认待命) · 多线热备 (MWAN3，默认待命) · 网页终端 (ttyd) · 文件管理 · Samba4 轻 NAS · 定时重启
 
           ### 默认信息
           - 管理地址：\`192.168.1.1\`（用户名 \`root\` / 密码 \`password\`，刷机后请及时修改）

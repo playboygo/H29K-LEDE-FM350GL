@@ -43,8 +43,10 @@ else
 	sed -i '/set wireless.default_radio${devidx}.encryption=psk2/a \\t\tset wireless.default_radio${devidx}.key=11235813' "$MAC80211_SH"
 fi
 
-echo "=== [3/9] 安装 H29K 硬件脚本、FM350-GL 软复位工具与定制 5G 控制台 ==="
-mkdir -p package/base-files/files/etc/hotplug.d/usb \
+echo "=== [3/9] 安装 H29K 硬件脚本、FM350-GL 软复位、5G 智能增强引擎与定制控制台 ==="
+mkdir -p package/base-files/files/etc/config \
+         package/base-files/files/etc/init.d \
+         package/base-files/files/etc/hotplug.d/usb \
          package/base-files/files/etc/hotplug.d/net \
          package/base-files/files/etc/uci-defaults \
          package/base-files/files/usr/bin \
@@ -53,20 +55,25 @@ mkdir -p package/base-files/files/etc/hotplug.d/usb \
          package/base-files/files/usr/share/luci/menu.d \
          package/base-files/files/www/luci-static/resources/view/h29k
 
+cp -f "$REPO_ROOT/Files/etc/config/h29k" package/base-files/files/etc/config/
+cp -f "$REPO_ROOT/Files/etc/init.d/h29k-5g-guardian" package/base-files/files/etc/init.d/
 cp -f "$REPO_ROOT/Files/etc/hotplug.d/usb/20-fm350gl-optimize" package/base-files/files/etc/hotplug.d/usb/
 cp -f "$REPO_ROOT/Files/etc/hotplug.d/net/45-fm350gl-rps" package/base-files/files/etc/hotplug.d/net/
 cp -f "$REPO_ROOT/Files/etc/uci-defaults/99-h29k-ui-defaults" package/base-files/files/etc/uci-defaults/
 cp -f "$REPO_ROOT/Files/usr/bin/fm350-reset" package/base-files/files/usr/bin/
+cp -f "$REPO_ROOT/Files/usr/bin/h29k-5g-guardian" package/base-files/files/usr/bin/
 cp -f "$REPO_ROOT/Files/usr/libexec/rpcd/h29k_panel" package/base-files/files/usr/libexec/rpcd/
 cp -f "$REPO_ROOT/Files/usr/share/rpcd/acl.d/luci-app-h29k-panel.json" package/base-files/files/usr/share/rpcd/acl.d/
 cp -f "$REPO_ROOT/Files/usr/share/luci/menu.d/luci-app-h29k-panel.json" package/base-files/files/usr/share/luci/menu.d/
 cp -f "$REPO_ROOT/Files/www/luci-static/resources/view/h29k/panel.js" package/base-files/files/www/luci-static/resources/view/h29k/
 cp -f "$REPO_ROOT/Files/www/luci-static/resources/view/h29k/panel.css" package/base-files/files/www/luci-static/resources/view/h29k/
 
-chmod +x package/base-files/files/etc/hotplug.d/usb/20-fm350gl-optimize \
+chmod +x package/base-files/files/etc/init.d/h29k-5g-guardian \
+         package/base-files/files/etc/hotplug.d/usb/20-fm350gl-optimize \
          package/base-files/files/etc/hotplug.d/net/45-fm350gl-rps \
          package/base-files/files/etc/uci-defaults/99-h29k-ui-defaults \
          package/base-files/files/usr/bin/fm350-reset \
+         package/base-files/files/usr/bin/h29k-5g-guardian \
          package/base-files/files/usr/libexec/rpcd/h29k_panel
 
 echo "=== [4/9] 写入 5G BBR / 缓冲区 sysctl 与开机 rc.local 兜底 ==="
