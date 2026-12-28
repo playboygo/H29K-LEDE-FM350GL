@@ -73,6 +73,32 @@ var callSetRfLock = rpc.declare({
 	expect: {}
 });
 
+var callOtaCheck = rpc.declare({
+	object: 'h29k_panel',
+	method: 'ota_check',
+	params: ['force'],
+	expect: {}
+});
+
+var callOtaStatus = rpc.declare({
+	object: 'h29k_panel',
+	method: 'ota_status',
+	expect: {}
+});
+
+var callOtaUpgrade = rpc.declare({
+	object: 'h29k_panel',
+	method: 'ota_upgrade',
+	params: ['keep_config'],
+	expect: {}
+});
+
+var callOtaCancel = rpc.declare({
+	object: 'h29k_panel',
+	method: 'ota_cancel',
+	expect: {}
+});
+
 var NR_BANDS = [
 	{ b: '1', label: 'N1', note: '2.1G' },
 	{ b: '3', label: 'N3', note: '1.8G' },
@@ -712,6 +738,223 @@ return view.extend({
 		});
 	},
 
+	_lastOta: null,
+	_otaTimer: null,
+
+	_checkOta: function(force, openModal) {
+		var self = this;
+		var btn = document.getElementById('h29k-ota-btn');
+		if (btn && force) {
+			btn.disabled = true;
+			btn.textContent = '检查中...';
+		}
+		callOtaCheck(!!force).then(function(res) {
+			self._lastOta = res || {};
+			var banner = document.getElementById('h29k-ota-banner');
+			var bText = document.getElementById('h29k-ota-banner-text');
+			var dismissed = '';
+			try { dismissed = localStorage.getItem('h29k_ota_dismissed') || ''; } catch (e) {}
+
+			if (btn) {
+				btn.disabled = false;
+				if (res && res.has_update) {
+					btn.className = 'h29k-btn has-update';
+					btn.innerHTML = '';
+					btn.appendChild(svgIcon('M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'));
+					btn.appendChild(document.createTextNode('发现新版本'));
+				} else {
+					btn.className = 'h29k-btn';
+					btn.innerHTML = '';
+					btn.appendChild(svgIcon('M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'));
+					btn.appendChild(document.createTextNode('检查更新'));
+				}
+			}
+
+			if (banner && res && res.ok && res.has_update && dismissed !== res.latest_version) {
+				if (bText) {
+					bText.textContent = '发现 GitHub 新固件：' + res.latest_version + '（当前：' + (res.current_version || '未知') + '），可一键在线更新（非强制）';
+				}
+				banner.className = 'h29k-ota-banner is-show';
+			} else if (banner) {
+				banner.className = 'h29k-ota-banner';
+			}
+
+			if (openModal) {
+				if (!res || !res.ok) {
+					ui.addNotification(null, E('p', (res && res.error) || '检查更新失败，请检查网络连接。'), 'warning');
+				} else {
+					self._showOtaModal(res);
+				}
+			}
+		}).catch(function(err) {
+			if (btn) {
+				btn.disabled = false;
+				btn.innerHTML = '';
+				btn.appendChild(svgIcon('M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'));
+				btn.appendChild(document.createTextNode('检查更新'));
+			}
+			if (openModal) ui.addNotification(null, E('p', '检查更新失败：' + err.message), 'danger');
+		});
+	},
+
+	_dismissOtaBanner: function() {
+		var ver = (this._lastOta && this._lastOta.latest_version) || '';
+		if (ver) {
+			try { localStorage.setItem('h29k_ota_dismissed', ver); } catch (e) {}
+		}
+		var banner = document.getElementById('h29k-ota-banner');
+		if (banner) banner.className = 'h29k-ota-banner';
+	},
+
+	_showOtaModal: function(info) {
+		var self = this;
+		info = info || self._lastOta || {};
+		var sizeMb = info.firmware_size ? (info.firmware_size / 1048576).toFixed(1) + ' MB' : '未知';
+		var pubDate = info.published_at ? info.published_at.replace('T', ' ').replace('Z', ' UTC') : '-';
+
+		if (!info.has_update) {
+			ui.showModal('固件已是最新版本', [
+				E('div', { 'class': 'h29k-ota-meta' }, [
+					E('span', {}, '当前版本：' + (info.current_version || '未知')),
+					E('span', {}, '最新正式版：' + (info.latest_version || '-')),
+					E('span', {}, '提交：' + (info.current_commit || '-'))
+				]),
+				E('p', {}, '当前已运行 GitHub 仓库最新正式版固件，无需更新。'),
+				E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [
+					info.html_url ? E('a', { 'class': 'btn', 'href': info.html_url, 'target': '_blank', 'rel': 'noopener' }, '查看 GitHub 发布页') : '',
+					' ',
+					E('button', { 'class': 'btn cbi-button-positive', 'click': ui.hideModal }, '好的')
+				])
+			]);
+			return;
+		}
+
+		var keepChkId = 'h29k-ota-keep-cfg';
+		ui.showModal('发现新版本固件（非强制更新）', [
+			E('div', { 'class': 'h29k-ota-meta' }, [
+				E('span', {}, '当前版本：' + (info.current_version || '未知')),
+				E('span', { 'style': 'color:var(--h29k-accent);font-weight:700' }, '最新版本：' + info.latest_version),
+				E('span', {}, '体积：' + sizeMb),
+				E('span', {}, '发布时间：' + pubDate)
+			]),
+			E('div', { 'class': 'h29k-ota-notes' }, info.notes || '暂无更新说明'),
+			E('label', { 'class': 'h29k-switch', 'style': 'margin:10px 0' }, [
+				E('input', { 'type': 'checkbox', 'id': keepChkId, 'checked': 'checked' }),
+				E('span', {}, '保留当前配置升级（同系列小版本推荐勾选；跨大版本建议取消勾选）')
+			]),
+			E('p', { 'style': 'font-size:12px;color:var(--h29k-muted);margin:6px 0 0' },
+				'安全机制：仅从官方 GitHub 仓库下载，自动核验 SHA-256 哈希与 sysupgrade 机型兼容性，全部通过后才开始刷写；升级期间约 2–3 分钟请勿断电。'),
+			E('div', { 'class': 'right', 'style': 'margin-top:14px;display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap' }, [
+				info.html_url ? E('a', { 'class': 'btn', 'href': info.html_url, 'target': '_blank', 'rel': 'noopener' }, 'GitHub 详情') : '',
+				E('button', { 'class': 'btn', 'click': function() { ui.hideModal(); } }, '暂不更新'),
+				E('button', {
+					'class': 'btn cbi-button-positive important',
+					'click': function() {
+						var chk = document.getElementById(keepChkId);
+						var keep = (chk && chk.checked) ? '1' : '0';
+						self._startOtaUpgrade(keep, info.latest_version);
+					}
+				}, '一键下载并更新')
+			])
+		]);
+	},
+
+	_startOtaUpgrade: function(keepCfg, targetVer) {
+		var self = this;
+		if (self._otaTimer) {
+			clearInterval(self._otaTimer);
+			self._otaTimer = null;
+		}
+		self._renderOtaProgressModal({
+			state: 'downloading',
+			progress_pct: 1,
+			downloaded_mb: '0.0',
+			total_mb: '0.0',
+			target_version: targetVer || '',
+			message: '正在启动在线更新任务...'
+		});
+		callOtaUpgrade(keepCfg).then(function(res) {
+			if (!res || !res.ok) {
+				self._renderOtaProgressModal({
+					state: 'error',
+					progress_pct: 0,
+					target_version: targetVer || '',
+					message: (res && res.error) || '启动更新失败'
+				});
+				return;
+			}
+			self._otaTimer = setInterval(function() {
+				callOtaStatus().then(function(st) {
+					if (!st) return;
+					self._renderOtaProgressModal(st);
+					if (st.state === 'error' || st.state === 'idle') {
+						clearInterval(self._otaTimer);
+						self._otaTimer = null;
+					} else if (st.state === 'flashing') {
+						clearInterval(self._otaTimer);
+						self._otaTimer = null;
+					}
+				}).catch(function() {
+					/* Router is likely rebooting into new firmware */
+				});
+			}, 1500);
+		}).catch(function(err) {
+			self._renderOtaProgressModal({
+				state: 'error',
+				progress_pct: 0,
+				target_version: targetVer || '',
+				message: '调用失败：' + err.message
+			});
+		});
+	},
+
+	_renderOtaProgressModal: function(st) {
+		var self = this;
+		var pct = Number(st.progress_pct) || 0;
+		var state = st.state || 'idle';
+		var isFlashing = (state === 'flashing');
+		var isError = (state === 'error');
+		var isDownloading = (state === 'downloading' || state === 'verifying');
+		var barCls = 'h29k-bar-fill' + (isError ? ' is-danger' : (isFlashing ? ' is-ok' : ''));
+		var title = isFlashing ? '正在刷写固件并重启（切勿断电）' : (isError ? '在线更新已安全中止' : '正在一键在线更新固件...');
+
+		var actions = [];
+		if (isDownloading) {
+			actions.push(E('button', {
+				'class': 'btn cbi-button-negative',
+				'click': function() {
+					callOtaCancel().then(function(r) {
+						if (self._otaTimer) { clearInterval(self._otaTimer); self._otaTimer = null; }
+						ui.hideModal();
+						ui.addNotification(null, E('p', (r && (r.message || r.error)) || '已取消下载'), 'info');
+					}).catch(function() {});
+				}
+			}, '取消下载'));
+		} else if (isError || state === 'idle') {
+			actions.push(E('button', { 'class': 'btn', 'click': ui.hideModal }, '关闭'));
+		} else if (isFlashing) {
+			actions.push(E('button', {
+				'class': 'btn cbi-button-positive',
+				'click': function() { window.location.reload(); }
+			}, '稍后刷新页面'));
+		}
+
+		ui.showModal(title, [
+			E('p', { 'style': 'font-weight:600;margin-bottom:6px' }, st.message || '处理中...'),
+			E('div', { 'class': 'h29k-ota-progress' }, [
+				E('div', { 'class': 'h29k-bar-track', 'style': 'height:10px' }, [
+					E('div', { 'class': barCls, 'style': 'width:' + Math.max(0, Math.min(100, pct)) + '%' })
+				]),
+				E('div', { 'class': 'h29k-kv', 'style': 'margin-top:6px' }, [
+					E('span', {}, '目标版本：' + (st.target_version || '-')),
+					E('span', {}, pct + '% (' + (st.downloaded_mb || '0.0') + ' / ' + (st.total_mb || '0.0') + ' MB)')
+				])
+			]),
+			isFlashing ? E('p', { 'style': 'font-size:12px;color:var(--h29k-warn-fg)' }, '路由器正在写入新固件并自动重启，期间网页短暂断连属正常现象，请等待 2–3 分钟后重新登录。') : '',
+			E('div', { 'class': 'right', 'style': 'margin-top:12px' }, actions)
+		]);
+	},
+
 	render: function(loaded) {
 		var self = this;
 		var data = (loaded && loaded[0]) || {};
@@ -786,6 +1029,15 @@ return view.extend({
 				]),
 				E('div', { 'class': 'h29k-top-actions' }, [
 					E('button', {
+						'id': 'h29k-ota-btn',
+						'type': 'button',
+						'class': 'h29k-btn',
+						'click': function() { self._checkOta(true, true); }
+					}, [
+						svgIcon('M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'),
+						'检查更新'
+					]),
+					E('button', {
 						'class': 'h29k-btn is-accent',
 						'click': function() { self._runHealthCheck(); }
 					}, [
@@ -806,6 +1058,26 @@ return view.extend({
 						svgIcon('M5 12.55a11 11 0 0 1 14.08 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01'),
 						'进入 QModem'
 					])
+				])
+			]),
+
+			/* Non-Forced GitHub OTA Update Banner (hidden unless new release exists) */
+			E('div', { 'id': 'h29k-ota-banner', 'class': 'h29k-ota-banner' }, [
+				E('div', { 'class': 'h29k-ota-banner-left' }, [
+					svgIcon('M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'),
+					E('span', { 'id': 'h29k-ota-banner-text' }, '')
+				]),
+				E('div', { 'class': 'h29k-ota-banner-actions' }, [
+					E('button', {
+						'type': 'button',
+						'class': 'h29k-btn is-sm is-primary',
+						'click': function() { self._showOtaModal(self._lastOta); }
+					}, '查看更新 / 一键升级'),
+					E('button', {
+						'type': 'button',
+						'class': 'h29k-btn is-sm',
+						'click': function() { self._dismissOtaBanner(); }
+					}, '暂不更新')
 				])
 			]),
 
@@ -1212,6 +1484,7 @@ return view.extend({
 			self._populateEngineForm(engData);
 			self._refreshRf(false, false);
 			self._refreshQos(false);
+			self._checkOta(false, false);
 		});
 
 		poll.add(function() {

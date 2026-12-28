@@ -551,7 +551,11 @@ case "$1" in
 		"arfcn": "",
 		"band": "",
 		"scs": ""
-	}
+	},
+	"ota_check": { "force": false },
+	"ota_status": {},
+	"ota_upgrade": { "keep_config": "1" },
+	"ota_cancel": {}
 }
 EOF
 		;;
@@ -1057,6 +1061,39 @@ EOF
 				RC=$?
 				rm -f "$RF_CACHE_FILE" "$FCC_DONE_FILE" 2>/dev/null || true
 				jq -n --argjson code "$RC" --arg message "$OUT" '{ code: $code, message: $message }'
+				;;
+			ota_check)
+				INPUT=$(cat 2>/dev/null || echo "{}")
+				FORCE=$(printf '%s' "$INPUT" | jq -r '.force // false' 2>/dev/null)
+				if [ -x /usr/bin/h29k-ota ]; then
+					[ "$FORCE" = "true" ] && /usr/bin/h29k-ota check --force || /usr/bin/h29k-ota check
+				else
+					jq -n '{ ok: false, has_update: false, error: "未安装 h29k-ota 组件" }'
+				fi
+				;;
+			ota_status)
+				if [ -x /usr/bin/h29k-ota ]; then
+					/usr/bin/h29k-ota status
+				else
+					jq -n '{ state: "idle", progress_pct: 0, message: "" }'
+				fi
+				;;
+			ota_upgrade)
+				INPUT=$(cat 2>/dev/null || echo "{}")
+				KEEP=$(printf '%s' "$INPUT" | jq -r '.keep_config // "1"' 2>/dev/null)
+				case "$KEEP" in 0|1) ;; *) KEEP="1" ;; esac
+				if [ -x /usr/bin/h29k-ota ]; then
+					/usr/bin/h29k-ota start "$KEEP"
+				else
+					jq -n '{ ok: false, error: "未安装 h29k-ota 组件" }'
+				fi
+				;;
+			ota_cancel)
+				if [ -x /usr/bin/h29k-ota ]; then
+					/usr/bin/h29k-ota cancel
+				else
+					jq -n '{ ok: false, error: "未安装 h29k-ota 组件" }'
+				fi
 				;;
 		esac
 		;;

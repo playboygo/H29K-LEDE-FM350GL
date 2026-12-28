@@ -8,7 +8,9 @@
 					"qos_info",
 					"rf_info",
 					"engine_status",
-					"health_check"
+					"health_check",
+					"ota_check",
+					"ota_status"
 				]
 			}
 		},
@@ -19,7 +21,9 @@
 					"set_scene",
 					"save_engine",
 					"probe_mtu",
-					"set_rf_lock"
+					"set_rf_lock",
+					"ota_upgrade",
+					"ota_cancel"
 				]
 			}
 		}

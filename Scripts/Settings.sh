@@ -63,6 +63,7 @@ cp -f "$REPO_ROOT/Files/etc/hotplug.d/net/45-fm350gl-rps" package/base-files/fil
 cp -f "$REPO_ROOT/Files/etc/uci-defaults/99-h29k-ui-defaults" package/base-files/files/etc/uci-defaults/
 cp -f "$REPO_ROOT/Files/usr/bin/fm350-reset" package/base-files/files/usr/bin/
 cp -f "$REPO_ROOT/Files/usr/bin/h29k-5g-guardian" package/base-files/files/usr/bin/
+cp -f "$REPO_ROOT/Files/usr/bin/h29k-ota" package/base-files/files/usr/bin/
 cp -f "$REPO_ROOT/Files/usr/libexec/rpcd/h29k_panel" package/base-files/files/usr/libexec/rpcd/
 cp -f "$REPO_ROOT/Files/usr/share/rpcd/acl.d/luci-app-h29k-panel.json" package/base-files/files/usr/share/rpcd/acl.d/
 cp -f "$REPO_ROOT/Files/usr/share/luci/menu.d/luci-app-h29k-panel.json" package/base-files/files/usr/share/luci/menu.d/
@@ -75,7 +76,22 @@ chmod +x package/base-files/files/etc/init.d/h29k-5g-guardian \
          package/base-files/files/etc/uci-defaults/99-h29k-ui-defaults \
          package/base-files/files/usr/bin/fm350-reset \
          package/base-files/files/usr/bin/h29k-5g-guardian \
+         package/base-files/files/usr/bin/h29k-ota \
          package/base-files/files/usr/libexec/rpcd/h29k_panel
+
+# Stamp firmware version metadata for non-forced GitHub Releases OTA checker
+H29K_VER="${H29K_RELEASE_TAG:-}"
+if [ -z "$H29K_VER" ]; then
+	H29K_VER=$(git -C "$REPO_ROOT" describe --tags --exact-match 2>/dev/null || git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null || true)
+fi
+[ -n "$H29K_VER" ] || H29K_VER="LEDE-H29K-FM350GL-$(date +%Y.%m.%d)"
+H29K_REV=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+cat <<EOF > package/base-files/files/etc/h29k_version
+H29K_REPO="playboygo/H29K-LEDE-FM350GL"
+H29K_VERSION="${H29K_VER}"
+H29K_COMMIT="${H29K_REV}"
+H29K_BUILD_DATE="$(date +%Y-%m-%d)"
+EOF
 
 echo "=== [4/9] 写入 5G BBR / 缓冲区 sysctl 与开机 rc.local 兜底 ==="
 if ! grep -q "FM350-GL 5G" package/base-files/files/etc/sysctl.conf; then

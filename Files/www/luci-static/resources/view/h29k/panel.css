@@ -816,3 +816,64 @@ html[data-darkmode="true"] .h29k-cockpit {
 		height: 32px;
 	}
 }
+
+/* GitHub OTA Non-Forced Update Banner & Modal */
+.h29k-ota-banner {
+	display: none;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	padding: 11px 16px;
+	border-radius: 14px;
+	background: var(--h29k-info-bg);
+	border: 1px solid var(--h29k-accent);
+	color: var(--h29k-ink);
+}
+.h29k-ota-banner.is-show {
+	display: flex;
+}
+.h29k-ota-banner-left {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-wrap: wrap;
+	font-size: 13px;
+}
+.h29k-ota-banner-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.h29k-ota-notes {
+	max-height: 220px;
+	overflow-y: auto;
+	margin: 10px 0;
+	padding: 10px 12px;
+	border-radius: 10px;
+	background: var(--h29k-subtle);
+	border: 1px solid var(--h29k-border);
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	word-break: break-word;
+	color: var(--h29k-ink);
+}
+.h29k-ota-meta {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px 16px;
+	font-size: 12.5px;
+	color: var(--h29k-muted);
+	margin-bottom: 8px;
+}
+.h29k-ota-progress {
+	margin: 12px 0;
+}
+.h29k-btn.has-update {
+	border-color: var(--h29k-accent);
+	color: var(--h29k-accent);
+	font-weight: 700;
+}
+

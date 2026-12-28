@@ -1,0 +1,356 @@
+#!/bin/sh
+# H29K-LEDE-FM350GL Safe GitHub Release OTA Checker & One-Click Upgrader
+# Subcommands: check [--force] | status | start <keep_config:0|1> | cancel
+# Strictly non-forced: only checks latest official release on demand/cache,
+# verifies SHA-256 + sysupgrade -T before flashing, and never auto-flashes.
+
+VERSION_FILE="${H29K_VERSION_FILE:-/etc/h29k_version}"
+CACHE_FILE="${H29K_OTA_CACHE:-/tmp/run/h29k_ota_check.json}"
+STATUS_FILE="${H29K_OTA_STATUS:-/tmp/run/h29k_ota_status.json}"
+LOCK_FILE="${H29K_OTA_LOCK:-/tmp/lock/h29k_ota.flock}"
+DL_PID_FILE="${H29K_OTA_DLPID:-/tmp/run/h29k_ota_dl.pid}"
+FW_TMP="${H29K_OTA_FW:-/tmp/h29k_ota_firmware.img.gz}"
+SUM_TMP="${H29K_OTA_SUM:-/tmp/h29k_ota_sha256sums}"
+CACHE_TTL=21600
+ASSET_NAME="openwrt-rockchip-armv8-hinlink_opc-h29k-squashfs-sysupgrade.img.gz"
+
+H29K_REPO="playboygo/H29K-LEDE-FM350GL"
+H29K_VERSION="unknown"
+H29K_COMMIT="unknown"
+H29K_BUILD_DATE=""
+
+[ -r "$VERSION_FILE" ] && . "$VERSION_FILE"
+
+mkdir -p /tmp/run /tmp/lock 2>/dev/null
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+write_status() {
+	local state="$1" pct="$2" dl_mb="$3" tot_mb="$4" target="$5" msg="$6"
+	local now
+	now=$(date +%s 2>/dev/null || echo 0)
+	is_uint "$pct" || pct=0
+	jq -n \
+		--arg state "$state" \
+		--argjson progress_pct "$pct" \
+		--arg downloaded_mb "${dl_mb:-0.0}" \
+		--arg total_mb "${tot_mb:-0.0}" \
+		--arg target_version "${target:-}" \
+		--arg message "${msg:-}" \
+		--argjson updated_at "$now" \
+		'{
+			state: $state,
+			progress_pct: $progress_pct,
+			downloaded_mb: $downloaded_mb,
+			total_mb: $total_mb,
+			target_version: $target_version,
+			message: $message,
+			updated_at: $updated_at
+		}' > "${STATUS_FILE}.tmp" 2>/dev/null && mv -f "${STATUS_FILE}.tmp" "$STATUS_FILE" 2>/dev/null
+}
+
+cmd_status() {
+	if [ -r "$STATUS_FILE" ] && jq -e . "$STATUS_FILE" >/dev/null 2>&1; then
+		cat "$STATUS_FILE"
+	else
+		jq -n \
+			--arg cur "$H29K_VERSION" \
+			'{ state: "idle", progress_pct: 0, downloaded_mb: "0.0", total_mb: "0.0", target_version: "", current_version: $cur, message: "" }'
+	fi
+}
+
+cmd_check() {
+	local force=0 now mtime age
+	[ "$1" = "--force" ] || [ "$1" = "true" ] && force=1
+	now=$(date +%s 2>/dev/null || echo 0)
+
+	if [ "$force" = "0" ] && [ -r "$CACHE_FILE" ]; then
+		mtime=$(stat -c %Y "$CACHE_FILE" 2>/dev/null || echo 0)
+		is_uint "$mtime" || mtime=0
+		age=$((now - mtime))
+		if [ "$mtime" -gt 0 ] && [ "$age" -ge 0 ] && [ "$age" -lt "$CACHE_TTL" ] && jq -e '.ok == true' "$CACHE_FILE" >/dev/null 2>&1; then
+			# Refresh current_version in case firmware was just upgraded
+			jq --arg cur "$H29K_VERSION" --arg commit "$H29K_COMMIT" --arg bdate "$H29K_BUILD_DATE" \
+				'.current_version = $cur | .current_commit = $commit | .build_date = $bdate | .has_update = (.latest_version != "" and .latest_version != $cur and .firmware_url != "")' \
+				"$CACHE_FILE"
+			return 0
+		fi
+	fi
+
+	local api_url raw
+	api_url="${H29K_OTA_API_URL:-https://api.github.com/repos/${H29K_REPO}/releases/latest}"
+	raw=$(curl -fsSL --connect-timeout 8 --max-time 15 \
+		-H "Accept: application/vnd.github+json" \
+		-H "User-Agent: H29K-LEDE-OTA/1.0" \
+		"$api_url" 2>/dev/null) || {
+		jq -n \
+			--arg repo "$H29K_REPO" \
+			--arg cur "$H29K_VERSION" \
+			--arg commit "$H29K_COMMIT" \
+			--arg bdate "$H29K_BUILD_DATE" \
+			'{
+				ok: false,
+				repo: $repo,
+				current_version: $cur,
+				current_commit: $commit,
+				build_date: $bdate,
+				has_update: false,
+				error: "无法连接 GitHub 检查更新（请检查网络连通性或稍后重试）"
+			}'
+		return 1
+	}
+
+	if ! printf '%s' "$raw" | jq -e '.tag_name' >/dev/null 2>&1; then
+		jq -n \
+			--arg repo "$H29K_REPO" \
+			--arg cur "$H29K_VERSION" \
+			--arg commit "$H29K_COMMIT" \
+			--arg bdate "$H29K_BUILD_DATE" \
+			'{
+				ok: false,
+				repo: $repo,
+				current_version: $cur,
+				current_commit: $commit,
+				build_date: $bdate,
+				has_update: false,
+				error: "GitHub 返回数据异常（可能触发匿名限流，请稍后再试）"
+			}'
+		return 1
+	fi
+
+	local out_json
+	out_json=$(printf '%s' "$raw" | jq \
+		--arg repo "$H29K_REPO" \
+		--arg cur "$H29K_VERSION" \
+		--arg commit "$H29K_COMMIT" \
+		--arg bdate "$H29K_BUILD_DATE" \
+		--arg asset "$ASSET_NAME" \
+		--argjson checked_at "$now" \
+		'
+		([.assets[]? | select(.name == $asset)][0]) as $fw |
+		([.assets[]? | select(.name == "sha256sums")][0]) as $sum |
+		(.tag_name // "") as $tag |
+		(($fw.browser_download_url // "")) as $fw_url |
+		{
+			ok: true,
+			repo: $repo,
+			checked_at: $checked_at,
+			current_version: $cur,
+			current_commit: $commit,
+			build_date: $bdate,
+			latest_version: $tag,
+			release_name: (.name // $tag),
+			published_at: (.published_at // ""),
+			html_url: (.html_url // ""),
+			notes: ((.body // "") | .[0:1600]),
+			firmware_name: ($fw.name // ""),
+			firmware_url: $fw_url,
+			firmware_size: ($fw.size // 0),
+			sha256sums_url: ($sum.browser_download_url // ""),
+			has_update: ($tag != "" and $tag != $cur and $fw_url != "")
+		}')
+
+	printf '%s\n' "$out_json" > "${CACHE_FILE}.tmp" 2>/dev/null && mv -f "${CACHE_FILE}.tmp" "$CACHE_FILE" 2>/dev/null
+	printf '%s\n' "$out_json"
+}
+
+run_worker() {
+	local keep_cfg="$1"
+	exec 9>"$LOCK_FILE"
+	if ! flock -n 9; then
+		return 0
+	fi
+
+	local info fw_url sum_url fw_size target_ver allowed_prefix
+	if [ -r "$CACHE_FILE" ] && jq -e '.ok == true' "$CACHE_FILE" >/dev/null 2>&1; then
+		info=$(cat "$CACHE_FILE")
+	else
+		info=$(cmd_check --force) || {
+			write_status "error" 0 "0.0" "0.0" "" "获取 GitHub 最新版本信息失败"
+			return 1
+		}
+	fi
+
+	target_ver=$(printf '%s' "$info" | jq -r '.latest_version // empty')
+	fw_url=$(printf '%s' "$info" | jq -r '.firmware_url // empty')
+	sum_url=$(printf '%s' "$info" | jq -r '.sha256sums_url // empty')
+	fw_size=$(printf '%s' "$info" | jq -r '.firmware_size // 0')
+	is_uint "$fw_size" || fw_size=0
+	local tot_mb
+	tot_mb=$(awk -v b="$fw_size" 'BEGIN { printf "%.1f", b / 1048576 }')
+
+	# Strict URL allowlist: only download from the official repository Releases
+	allowed_prefix="${H29K_OTA_ALLOWED_PREFIX:-https://github.com/${H29K_REPO}/releases/download/}"
+	case "$fw_url" in
+		"${allowed_prefix}"*) ;;
+		*)
+			write_status "error" 0 "0.0" "$tot_mb" "$target_ver" "固件下载地址不在官方仓库白名单内，已拒绝下载"
+			return 1
+			;;
+	esac
+	case "$sum_url" in
+		"${allowed_prefix}"*) ;;
+		*)
+			write_status "error" 0 "0.0" "$tot_mb" "$target_ver" "缺少官方 sha256sums 校验文件，为安全起见拒绝刷写"
+			return 1
+			;;
+	esac
+
+	# Check /tmp free RAM space (firmware size + 32 MB headroom)
+	local free_kb need_kb
+	free_kb=$(df -k /tmp 2>/dev/null | awk 'NR==2 {print $4}')
+	is_uint "$free_kb" || free_kb=0
+	need_kb=$((fw_size / 1024 + 32768))
+	if [ "$free_kb" -lt "$need_kb" ]; then
+		write_status "error" 0 "0.0" "$tot_mb" "$target_ver" "内存临时空间 (/tmp) 不足，无法下载固件"
+		return 1
+	fi
+
+	rm -f "$FW_TMP" "$SUM_TMP" "$DL_PID_FILE" 2>/dev/null
+	write_status "downloading" 1 "0.0" "$tot_mb" "$target_ver" "正在下载 SHA-256 校验清单..."
+
+	if ! curl -fsSL --connect-timeout 10 --max-time 30 "$sum_url" -o "$SUM_TMP" 2>/dev/null; then
+		rm -f "$SUM_TMP"
+		write_status "error" 0 "0.0" "$tot_mb" "$target_ver" "下载 sha256sums 失败，请检查网络连接"
+		return 1
+	fi
+
+	local expected_sha
+	expected_sha=$(awk -v name="$ASSET_NAME" '$2 == name || $2 == ("*" name) { print $1; exit }' "$SUM_TMP")
+	case "$expected_sha" in
+		????????????????????????????????????????????????????????????????)
+			case "$expected_sha" in
+				*[!0-9a-fA-F]*) expected_sha="" ;;
+			esac
+			;;
+		*) expected_sha="" ;;
+	esac
+	if [ -z "$expected_sha" ]; then
+		rm -f "$SUM_TMP"
+		write_status "error" 0 "0.0" "$tot_mb" "$target_ver" "sha256sums 中未找到有效的固件校验值"
+		return 1
+	fi
+
+	write_status "downloading" 2 "0.0" "$tot_mb" "$target_ver" "正在从 GitHub 下载固件 ${target_ver}..."
+
+	# Download in background so we can track live byte progress every 1s
+	curl -fSL --connect-timeout 15 --max-time 600 --retry 2 -o "$FW_TMP" "$fw_url" >/dev/null 2>&1 &
+	local dl_pid=$!
+	echo "$dl_pid" > "$DL_PID_FILE"
+
+	while kill -0 "$dl_pid" 2>/dev/null; do
+		if [ -f "$FW_TMP" ]; then
+			local cur_bytes cur_mb pct=5
+			cur_bytes=$(stat -c %s "$FW_TMP" 2>/dev/null || echo 0)
+			is_uint "$cur_bytes" || cur_bytes=0
+			cur_mb=$(awk -v b="$cur_bytes" 'BEGIN { printf "%.1f", b / 1048576 }')
+			if [ "$fw_size" -gt 0 ]; then
+				pct=$((cur_bytes * 90 / fw_size))
+				[ "$pct" -lt 2 ] && pct=2
+				[ "$pct" -gt 90 ] && pct=90
+			fi
+			write_status "downloading" "$pct" "$cur_mb" "$tot_mb" "$target_ver" "正在下载固件 (${cur_mb} / ${tot_mb} MB)..."
+		fi
+		sleep 1
+	done
+
+	wait "$dl_pid"
+	local dl_rc=$?
+	rm -f "$DL_PID_FILE"
+
+	if [ "$dl_rc" -ne 0 ] || [ ! -s "$FW_TMP" ]; then
+		rm -f "$FW_TMP" "$SUM_TMP"
+		# If cancelled by user, status was already reset to idle
+		if [ "$(jq -r '.state // empty' "$STATUS_FILE" 2>/dev/null)" != "idle" ]; then
+			write_status "error" 0 "0.0" "$tot_mb" "$target_ver" "固件下载中断或失败，未对系统做任何改动"
+		fi
+		return 1
+	fi
+
+	write_status "verifying" 92 "$tot_mb" "$tot_mb" "$target_ver" "下载完成，正在核验 SHA-256 哈希值..."
+	local actual_sha
+	actual_sha=$(sha256sum "$FW_TMP" 2>/dev/null | awk '{print $1}')
+	if [ "$(printf '%s' "$actual_sha" | tr 'A-F' 'a-f')" != "$(printf '%s' "$expected_sha" | tr 'A-F' 'a-f')" ]; then
+		rm -f "$FW_TMP" "$SUM_TMP"
+		write_status "error" 0 "$tot_mb" "$tot_mb" "$target_ver" "SHA-256 校验不匹配！已自动删除损坏文件，拒绝刷写"
+		return 1
+	fi
+
+	write_status "verifying" 96 "$tot_mb" "$tot_mb" "$target_ver" "SHA-256 校验通过，正在执行 sysupgrade 镜像兼容性检查..."
+	if ! sysupgrade -T "$FW_TMP" >/dev/null 2>&1; then
+		rm -f "$FW_TMP" "$SUM_TMP"
+		write_status "error" 0 "$tot_mb" "$tot_mb" "$target_ver" "sysupgrade 镜像兼容性检验未通过，已安全中止"
+		return 1
+	fi
+
+	write_status "flashing" 100 "$tot_mb" "$tot_mb" "$target_ver" "所有校验已通过！正在刷写固件并重启（约 2–3 分钟，请勿断电）..."
+	logger -t h29k-ota "Verified $target_ver (SHA256=$actual_sha, keep_config=$keep_cfg), invoking sysupgrade"
+	rm -f "$SUM_TMP"
+	sleep 2
+
+	if [ "$keep_cfg" = "0" ]; then
+		exec sysupgrade -n "$FW_TMP"
+	else
+		exec sysupgrade "$FW_TMP"
+	fi
+}
+
+cmd_start() {
+	local keep_cfg="$1"
+	case "$keep_cfg" in 0|1) ;; *) keep_cfg="1" ;; esac
+
+	# Reject if another OTA is already running
+	if ! flock -n "$LOCK_FILE" true 2>/dev/null; then
+		jq -n '{ ok: false, error: "已有升级任务正在进行中，请勿重复启动" }'
+		return 1
+	fi
+
+	write_status "downloading" 1 "0.0" "0.0" "" "正在初始化在线更新任务..."
+	nohup "$0" _worker "$keep_cfg" </dev/null >/dev/null 2>&1 &
+	jq -n --arg keep "$keep_cfg" '{ ok: true, keep_config: $keep, message: "已启动后台在线更新，正在下载并校验固件..." }'
+}
+
+cmd_cancel() {
+	local cur_state
+	cur_state=$(jq -r '.state // "idle"' "$STATUS_FILE" 2>/dev/null || echo "idle")
+	if [ "$cur_state" = "flashing" ]; then
+		jq -n '{ ok: false, error: "固件已进入刷写阶段，为防止变砖不可取消！" }'
+		return 1
+	fi
+	if [ -r "$DL_PID_FILE" ]; then
+		local pid
+		pid=$(cat "$DL_PID_FILE" 2>/dev/null)
+		[ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+		rm -f "$DL_PID_FILE"
+	fi
+	rm -f "$FW_TMP" "$SUM_TMP" 2>/dev/null
+	write_status "idle" 0 "0.0" "0.0" "" "已取消下载"
+	jq -n '{ ok: true, message: "已取消固件下载并清理临时文件" }'
+}
+
+case "$1" in
+	check)
+		cmd_check "$2"
+		;;
+	status)
+		cmd_status
+		;;
+	start)
+		cmd_start "$2"
+		;;
+	cancel)
+		cmd_cancel
+		;;
+	_worker)
+		run_worker "$2"
+		;;
+	*)
+		echo "Usage: $0 {check [--force]|status|start <0|1>|cancel}"
+		exit 1
+		;;
+esac
