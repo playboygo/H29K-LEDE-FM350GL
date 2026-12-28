@@ -1,0 +1,57 @@
+name: Publish verified cloud build files
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing H29K prerelease tag
+        required: true
+      manifest:
+        description: JSON array of filenames, SHA-256 checksums and ordered Git blob IDs
+        required: true
+permissions:
+  contents: write
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify local build outputs before attaching to prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          MANIFEST: ${{ inputs.manifest }}
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, re, subprocess, tempfile
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args])
+
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"LEDE-H29K-FM350GL-[A-Za-z0-9.-]+", tag):
+              raise ValueError("Invalid H29K tag")
+          info = json.loads(gh("release", "view", tag, "--json", "isPrerelease"))
+          if not info["isPrerelease"]:
+              raise ValueError("Only prereleases are supported")
+          with tempfile.TemporaryDirectory() as tmp:
+              outputs = []
+              for item in json.loads(os.environ["MANIFEST"]):
+                  name = item["file"]
+                  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]+", name):
+                      raise ValueError("Invalid filename")
+                  path = pathlib.Path(tmp, name)
+                  digest = hashlib.sha256()
+                  with path.open("xb") as out:
+                      for blob in item["chunks"]:
+                          if not re.fullmatch("[a-f0-9]{40}", blob):
+                              raise ValueError("Invalid blob ID")
+                          data = gh("api", "-H", "Accept: application/vnd.github.raw+json",
+                                    "repos/" + os.environ["GH_REPO"] + "/git/blobs/" + blob)
+                          digest.update(data)
+                          out.write(data)
+                  if digest.hexdigest() != item["sha256"]:
+                      raise ValueError("SHA-256 mismatch for " + name)
+                  outputs.append(str(path))
+              gh("release", "upload", tag, *outputs)
