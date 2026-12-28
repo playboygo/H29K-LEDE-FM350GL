@@ -101,6 +101,10 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/release_files"
           cd "$WORKDIR/bin/targets/rockchip/armv8"
           cp -f openwrt-rockchip-armv8-hinlink_opc-h29k-squashfs-sysupgrade.img.gz sha256sums "$GITHUB_WORKSPACE/release_files/"
+          cd "$GITHUB_WORKSPACE/release_files"
+          sha256sum *.img.gz > sha256sums
+          sha256sum -c sha256sums
+          gzip -t *.img.gz
           ls -lh "$GITHUB_WORKSPACE/release_files"
           echo "FIRMWARE_DIR=$GITHUB_WORKSPACE/release_files" >> "$GITHUB_ENV"
           echo "status=success" >> "$GITHUB_OUTPUT"
@@ -117,6 +121,7 @@ jobs:
         if: steps.organize.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
         run: |
           TAG="LEDE-H29K-FM350GL-$(date +'%Y.%m.%d-%H%M')"
+          if [ "$GITHUB_REF_NAME" = r5-rc2 ]; then TAG="$TAG-r5-rc2"; fi
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
           SHA=$(grep 'hinlink_opc-h29k-squashfs-sysupgrade.img.gz' "$FIRMWARE_DIR/sha256sums" | awk '{print $1}')
           cat <<EOF > release.txt
@@ -146,7 +151,9 @@ jobs:
         if: steps.release_notes.outputs.status == 'success'
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ github.ref_name == 'r5-rc2' }}
           tag_name: ${{ steps.release_notes.outputs.release_tag }}
           name: ${{ steps.release_notes.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           body_path: release.txt
           files: ${{ env.FIRMWARE_DIR }}/*
