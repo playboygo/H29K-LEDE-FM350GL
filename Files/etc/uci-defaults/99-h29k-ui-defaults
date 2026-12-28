@@ -1,16 +1,73 @@
 #!/bin/sh
 
-# Set Argon as default LuCI theme and Chinese UI language
+# 1. Set MaoFan (猫点饭) as default LuCI theme and Chinese UI language (Argon kept as fallback)
 uci -q batch <<-EOF
-	set luci.main.mediaurlbase='/luci-static/argon'
+	set luci.themes.Maofan='/luci-static/maofan'
+	set luci.main.mediaurlbase='/luci-static/maofan'
 	set luci.main.lang='zh_cn'
 	commit luci
 EOF
 
-# Enable irqbalance by default for RK3528 4-core + USB3 5G RNDIS throughput
-if [ -f /etc/config/irqbalance ]; then
-	uci -q set irqbalance.irqbalance.enabled='1'
-	uci -q commit irqbalance
+if [ -f /etc/config/maofan ]; then
+	uci -q batch <<-EOF
+		set maofan.main.brand_title='H29K · 5G CPE'
+		set maofan.main.auto_nat='1'
+		set maofan.main.collector='1'
+		set maofan.main.nav_layout='side'
+		set maofan.main.wallpaper_mode='bing'
+		commit maofan
+	EOF
+fi
+
+if [ -f /etc/config/argon ]; then
+	uci -q batch <<-EOF
+		set argon.@global[0].primary='#3b82f6'
+		set argon.@global[0].dark_primary='#38bdf8'
+		set argon.@global[0].blur='12'
+		set argon.@global[0].blur_dark='14'
+		set argon.@global[0].transparency='0.5'
+		set argon.@global[0].transparency_dark='0.6'
+		set argon.@global[0].mode='normal'
+		commit argon
+	EOF
+fi
+
+# 2. Enable NAT1 (FullCone NAT) & SYN flood protection by default in fw3
+# Note: Software flow_offloading (kmod-ipt-offload) is built-in and toggleable in LuCI Firewall
+#       (kept off by default so OpenClash transparent proxy & SQM are never bypassed)
+if [ -f /etc/config/firewall ]; then
+	uci -q batch <<-EOF
+		set firewall.@defaults[0].fullcone='1'
+		set firewall.@defaults[0].syn_flood='1'
+		commit firewall
+	EOF
+fi
+
+# 3. Enable automatic UPnP + NAT-PMP out of the box (ideal for gaming & P2P)
+if [ -f /etc/config/upnpd ]; then
+	uci -q batch <<-EOF
+		set upnpd.config.enabled='1'
+		set upnpd.config.enable_upnp='1'
+		set upnpd.config.enable_natpmp='1'
+		set upnpd.config.secure_mode='1'
+		set upnpd.config.igdv1='1'
+		commit upnpd
+	EOF
+fi
+
+# 4. Bind H29K physical blue:5g LED (gpio4 RK_PC3) to FM350-GL usb0 netdev link/tx/rx
+if [ -f /etc/config/system ] && ! uci -q get system.led_h29k_5g >/dev/null 2>&1; then
+	uci -q batch <<-EOF
+		set system.led_h29k_5g=led
+		set system.led_h29k_5g.name='5G_WWAN'
+		set system.led_h29k_5g.sysfs='blue:5g'
+		set system.led_h29k_5g.trigger='netdev'
+		set system.led_h29k_5g.dev='usb0'
+		add_list system.led_h29k_5g.mode='link'
+		add_list system.led_h29k_5g.mode='tx'
+		add_list system.led_h29k_5g.mode='rx'
+		commit system
+	EOF
 fi
 
 exit 0

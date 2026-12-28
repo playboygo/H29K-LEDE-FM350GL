@@ -6,7 +6,7 @@ set -e
 REPO_ROOT="${1:-$GITHUB_WORKSPACE}"
 [ -d "$REPO_ROOT/Files" ] || REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-echo "=== [1/8] 基础系统配置（主机名 / 时区 / NTP / Shell / 版本信息） ==="
+echo "=== [1/9] 基础系统配置（主机名 / 时区 / NTP / Shell / 版本信息） ==="
 sed -i 's/LEDE/H29K/g' package/base-files/files/bin/config_generate
 
 sed -i "s/timezone='.*'/timezone='CST-8'/g" package/base-files/files/bin/config_generate
@@ -32,35 +32,49 @@ if [ -f package/lean/autocore/files/arm/index.htm ] && ! grep -q "Compile update
 	sed -i '/CPU usage/a\                <tr><td width="33%"><%:Compile update%></td><td><a target="_blank" href="https://github.com/playboygo/H29K-LEDE-FM350GL/releases">👇查看</a></td></tr>' package/lean/autocore/files/arm/index.htm
 fi
 
-echo "=== [2/8] 适配新版 mac80211.sh 默认 Wi-Fi（H29K / 11235813） ==="
+echo "=== [2/9] 适配新版 mac80211.sh 默认 Wi-Fi（H29K / 11235813） ==="
 MAC80211_SH="package/kernel/mac80211/files/lib/wifi/mac80211.sh"
 if grep -q '\[ -n "\$ssid" \] || ssid="LEDE"' "$MAC80211_SH"; then
-	sed -i 's|\[ -n "\$ssid" \] || ssid="LEDE"|[ -n "$ssid" ] || ssid="H29K"\n\t[ -n "$key" ] || key="11235813"|' "$MAC80211_SH"
-	sed -i 's|\[ -n "\$encryption" \] || encryption="none"|[ -n "$encryption" ] || encryption="psk2"|' "$MAC80211_SH"
+	sed -i 's#\[ -n "\$ssid" \] || ssid="LEDE"#[ -n "$ssid" ] || ssid="H29K"\n\t[ -n "$key" ] || key="11235813"#' "$MAC80211_SH"
+	sed -i 's#\[ -n "\$encryption" \] || encryption="none"#[ -n "$encryption" ] || encryption="psk2"#' "$MAC80211_SH"
 else
 	sed -i 's/set wireless.default_radio${devidx}.ssid=LEDE/set wireless.default_radio${devidx}.ssid=H29K/g' "$MAC80211_SH"
 	sed -i 's/set wireless.default_radio${devidx}.encryption=none/set wireless.default_radio${devidx}.encryption=psk2/' "$MAC80211_SH"
 	sed -i '/set wireless.default_radio${devidx}.encryption=psk2/a \\t\tset wireless.default_radio${devidx}.key=11235813' "$MAC80211_SH"
 fi
 
-echo "=== [3/8] 安装 FM350-GL 防休眠 / RPS 分流 / Argon 默认主题脚本 ==="
+echo "=== [3/9] 安装 H29K 硬件脚本、FM350-GL 软复位工具与定制 5G 控制台 ==="
 mkdir -p package/base-files/files/etc/hotplug.d/usb \
          package/base-files/files/etc/hotplug.d/net \
-         package/base-files/files/etc/uci-defaults
+         package/base-files/files/etc/uci-defaults \
+         package/base-files/files/usr/bin \
+         package/base-files/files/usr/libexec/rpcd \
+         package/base-files/files/usr/share/rpcd/acl.d \
+         package/base-files/files/usr/share/luci/menu.d \
+         package/base-files/files/www/luci-static/resources/view/h29k
 
 cp -f "$REPO_ROOT/Files/etc/hotplug.d/usb/20-fm350gl-optimize" package/base-files/files/etc/hotplug.d/usb/
 cp -f "$REPO_ROOT/Files/etc/hotplug.d/net/45-fm350gl-rps" package/base-files/files/etc/hotplug.d/net/
 cp -f "$REPO_ROOT/Files/etc/uci-defaults/99-h29k-ui-defaults" package/base-files/files/etc/uci-defaults/
+cp -f "$REPO_ROOT/Files/usr/bin/fm350-reset" package/base-files/files/usr/bin/
+cp -f "$REPO_ROOT/Files/usr/libexec/rpcd/h29k_panel" package/base-files/files/usr/libexec/rpcd/
+cp -f "$REPO_ROOT/Files/usr/share/rpcd/acl.d/luci-app-h29k-panel.json" package/base-files/files/usr/share/rpcd/acl.d/
+cp -f "$REPO_ROOT/Files/usr/share/luci/menu.d/luci-app-h29k-panel.json" package/base-files/files/usr/share/luci/menu.d/
+cp -f "$REPO_ROOT/Files/www/luci-static/resources/view/h29k/panel.js" package/base-files/files/www/luci-static/resources/view/h29k/
+cp -f "$REPO_ROOT/Files/www/luci-static/resources/view/h29k/panel.css" package/base-files/files/www/luci-static/resources/view/h29k/
+
 chmod +x package/base-files/files/etc/hotplug.d/usb/20-fm350gl-optimize \
          package/base-files/files/etc/hotplug.d/net/45-fm350gl-rps \
-         package/base-files/files/etc/uci-defaults/99-h29k-ui-defaults
+         package/base-files/files/etc/uci-defaults/99-h29k-ui-defaults \
+         package/base-files/files/usr/bin/fm350-reset \
+         package/base-files/files/usr/libexec/rpcd/h29k_panel
 
-echo "=== [4/8] 写入 5G BBR / 缓冲区 sysctl 与开机 rc.local 兜底 ==="
+echo "=== [4/9] 写入 5G BBR / 缓冲区 sysctl 与开机 rc.local 兜底 ==="
 if ! grep -q "FM350-GL 5G" package/base-files/files/etc/sysctl.conf; then
 cat <<'EOF' >> package/base-files/files/etc/sysctl.conf
 net.netfilter.nf_conntrack_max=65535
 
-# FM350-GL 5G high-throughput & BBR tuning
+# FM350-GL 5G high-throughput & BBR tuning (also accelerates OpenClash local proxy)
 net.core.default_qdisc=fq_codel
 net.ipv4.tcp_congestion_control=bbr
 net.core.rmem_max=16777216
@@ -100,17 +114,33 @@ for iface in /sys/class/net/usb* /sys/class/net/wwan* /sys/class/net/eth*; do
 	done
 done
 
+# Enable NIC hardware offload (checksum / GSO / GRO / TSO) where supported by RK3528 GMAC & USB3
+if command -v ethtool >/dev/null 2>&1; then
+	for nic in eth0 usb0; do
+		[ -d "/sys/class/net/$nic" ] || continue
+		ethtool -K "$nic" rx on tx on sg on tso on gso on gro on 2>/dev/null || true
+	done
+fi
+
 exit 0
 EOF
 fi
 
-echo "=== [5/8] 修复 H29K 四核 SMP 中断绑核（eth0->CPU2, xhci-hcd->CPU3） ==="
+echo "=== [5/9] 修复 H29K 四核 SMP 中断绑核与原厂 hinlink,h29k 升级兼容 ==="
 SMP_SCRIPT="target/linux/rockchip/armv8/base-files/etc/hotplug.d/net/40-net-smp-affinity"
 if [ -f "$SMP_SCRIPT" ] && ! grep -q "hinlink,opc-h29k" "$SMP_SCRIPT"; then
 	sed -i '/widora,mangopi-m28c)/i\hinlink,opc-h29k)\n\tset_interface_core 4 "eth0"\n\tset_interface_core 8 "usb0" "xhci-hcd:usb[0-9]+"\n\t;;' "$SMP_SCRIPT"
 fi
 
-echo "=== [6/8] 优化 QModem 默认配置与 FM350-GL-00 (F27) UI / TTL 兼容 ==="
+# Add hinlink,h29k to SUPPORTED_DEVICES so sysupgrade from vendor firmware works cleanly
+ARMV8_MK="target/linux/rockchip/image/armv8.mk"
+if [ -f "$ARMV8_MK" ] && ! grep -q "SUPPORTED_DEVICES += hinlink,h29k" "$ARMV8_MK"; then
+	sed -i '/define Device\/hinlink_opc-h29k/,/endef/ {
+		/DEVICE_MODEL := OPC-H29K/a\  SUPPORTED_DEVICES += hinlink,h29k
+	}' "$ARMV8_MK"
+fi
+
+echo "=== [6/9] 优化 QModem 默认配置与 FM350-GL-00 (F27) UI / TTL 兼容 ==="
 QMODEM_CFG="feeds/qmodem/application/qmodem/files/etc/config/qmodem"
 if [ -f "$QMODEM_CFG" ]; then
 	sed -i "s/option try_preset_pcie \"1\"/option try_preset_pcie \"0\"/" "$QMODEM_CFG"
@@ -132,29 +162,55 @@ if [ -f "$AT_ZH" ] && [ -f "$REPO_ROOT/Files/qmodem/fm350gl_at_commands_zh.json"
 		'.fibocom.mediatek = $fm350[0]' "$AT_ZH" > "${AT_ZH}.tmp" && mv "${AT_ZH}.tmp" "$AT_ZH"
 fi
 
-echo "=== [7/8] 注入 QModem Next Argon 主题样式优化 ==="
+echo "=== [7/9] 注入 H29K Obsidian UI 皮肤、MaoFan FM350-GL 专项适配与 QModem Next 样式 ==="
+MAOFAN_SNAP="package/maofan/maofan-data/root/usr/share/maofan/snapshot.uc"
+if [ -f "$MAOFAN_SNAP" ]; then
+	sed -i "s/match(dev, \/\^(usb4g|wwan|rmnet|qmi|ccmni)\/)/match(dev, \/\^(usb[0-9]+|usb4g|wwan|rmnet|qmi|ccmni)\/)/g" "$MAOFAN_SNAP"
+	sed -i "s/dname == 'sierra')/dname == 'sierra' || dname == 'rndis_host')/g" "$MAOFAN_SNAP"
+	sed -i "s/match(nname, \/\^(wwan|rmnet|qmi|ccmni|usb4g)\/)/match(nname, \/\^(wwan|rmnet|qmi|ccmni|usb4g|usb[0-9]+)\/)/g" "$MAOFAN_SNAP"
+fi
+
+ARGON_CSS="feeds/luci/themes/luci-theme-argon/htdocs/luci-static/argon/css/cascade.css"
+if [ -f "$ARGON_CSS" ] && [ -f "$REPO_ROOT/Files/theme/h29k-ui.css" ] && ! grep -q "H29K Obsidian / Cyber-Glass" "$ARGON_CSS"; then
+	printf "\n" >> "$ARGON_CSS"
+	cat "$REPO_ROOT/Files/theme/h29k-ui.css" >> "$ARGON_CSS"
+fi
+
 QMODEM_CSS="feeds/qmodem/luci/luci-app-qmodem-next/htdocs/luci-static/resources/qmodem/qmodem-next.css"
-if [ -f "$QMODEM_CSS" ] && [ -f "$REPO_ROOT/Files/qmodem/qmodem-next-custom.css" ]; then
+if [ -f "$QMODEM_CSS" ] && [ -f "$REPO_ROOT/Files/qmodem/qmodem-next-custom.css" ] && ! grep -q "H29K" "$QMODEM_CSS"; then
 	cat "$REPO_ROOT/Files/qmodem/qmodem-next-custom.css" >> "$QMODEM_CSS"
 fi
 
-echo "=== [8/8] 预置 OpenClash ARM64 Mihomo (clash_meta) 核心 ==="
+echo "=== [8/9] 预置 OpenClash ARM64 Mihomo (clash_meta) 核心（支持 Token 防限流与 ELF 校验） ==="
 OC_CORE_DIR="feeds/luci/applications/luci-app-openclash/root/etc/openclash/core"
 if [ -d "feeds/luci/applications/luci-app-openclash/root/etc/openclash" ]; then
 	mkdir -p "$OC_CORE_DIR"
-	CORE_URL=$(curl -sL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
-		| jq -r '.assets[] | select(.name | test("^mihomo-linux-arm64-v.*\\.gz$")) | .browser_download_url' \
-		| grep -v 'compatible\|go12' | head -n 1)
-	if [ -n "$CORE_URL" ]; then
-		echo "Downloading Mihomo ARM64 core: $CORE_URL"
-		curl -sL "$CORE_URL" | gunzip > "$OC_CORE_DIR/clash_meta"
-		chmod 0755 "$OC_CORE_DIR/clash_meta"
-		ls -lh "$OC_CORE_DIR/clash_meta"
+	if [ -s "$OC_CORE_DIR/clash_meta" ] && file "$OC_CORE_DIR/clash_meta" 2>/dev/null | grep -q "ARM aarch64"; then
+		echo "Existing valid ARM64 clash_meta found, keeping it."
 	else
-		echo "WARNING: Failed to resolve Mihomo ARM64 download URL; skipping pre-bundled core."
+		AUTH_ARGS=()
+		[ -n "${GITHUB_TOKEN:-}" ] && AUTH_ARGS=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+		CORE_URL=$(curl -fsSL "${AUTH_ARGS[@]}" https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+			| jq -r '.assets[] | select(.name | test("^mihomo-linux-arm64-v.*\\.gz$")) | .browser_download_url' \
+			| grep -v 'compatible\|go12' | head -n 1 || true)
+		if [ -n "$CORE_URL" ]; then
+			echo "Downloading Mihomo ARM64 core: $CORE_URL"
+			curl -fsSL "${AUTH_ARGS[@]}" "$CORE_URL" | gunzip > "${OC_CORE_DIR}/clash_meta.tmp"
+			if [ -s "${OC_CORE_DIR}/clash_meta.tmp" ] && head -c 4 "${OC_CORE_DIR}/clash_meta.tmp" | grep -q $'\x7fELF'; then
+				mv "${OC_CORE_DIR}/clash_meta.tmp" "$OC_CORE_DIR/clash_meta"
+				chmod 0755 "$OC_CORE_DIR/clash_meta"
+				ls -lh "$OC_CORE_DIR/clash_meta"
+			else
+				rm -f "${OC_CORE_DIR}/clash_meta.tmp"
+				echo "WARNING: Downloaded Mihomo core failed ELF validation; skipping."
+			fi
+		else
+			echo "WARNING: Failed to resolve Mihomo ARM64 download URL; skipping pre-bundled core."
+		fi
 	fi
 fi
 
+echo "=== [9/9] 检查完成 ==="
 echo "========================="
-echo " H29K + FM350-GL 专项优化配置完成"
+echo " H29K + FM350-GL 专项硬件适配与全功能 UI 优化完成"
 echo "========================="

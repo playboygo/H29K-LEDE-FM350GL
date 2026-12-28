@@ -1,0 +1,15 @@
+{
+	"luci-app-h29k-panel": {
+		"description": "Grant access to H29K 5G Cockpit telemetry and modem reset",
+		"read": {
+			"ubus": {
+				"h29k_panel": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"h29k_panel": [ "reset_modem" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,157 @@
+#!/bin/sh
+# rpcd ubus backend for H29K 5G Cockpit (h29k.panel)
+
+case "$1" in
+	list)
+		echo '{ "status": {}, "reset_modem": {} }'
+		;;
+	call)
+		case "$2" in
+			status)
+				# CPU temperature (RK3528 tsadc)
+				TEMP_RAW=0
+				if [ -r /sys/class/thermal/thermal_zone0/temp ]; then
+					TEMP_RAW=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+				fi
+				TEMP_C=$(awk -v t="${TEMP_RAW:-0}" 'BEGIN { printf "%.1f", t / 1000 }')
+
+				# Load average & uptime
+				LOAD=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null)
+				UPTIME_SEC=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)
+
+				# Memory (kB)
+				MEM_TOTAL=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+				MEM_AVAIL=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)
+				[ -n "$MEM_TOTAL" ] || MEM_TOTAL=1
+				[ -n "$MEM_AVAIL" ] || MEM_AVAIL=0
+				MEM_USED=$((MEM_TOTAL - MEM_AVAIL))
+
+				# Root storage
+				DISK_INFO=$(df -m / 2>/dev/null | awk 'NR==2 {printf "%s %s %s", $2, $3, $5}')
+				DISK_TOTAL=$(echo "$DISK_INFO" | awk '{print $1}')
+				DISK_USED=$(echo "$DISK_INFO" | awk '{print $2}')
+				DISK_PCT=$(echo "$DISK_INFO" | awk '{print $3}')
+
+				# External storage mounts (SD/USB)
+				EXT_COUNT=$(df -m 2>/dev/null | awk '$1 ~ /^\/dev\/(sd|mmcblk1)/ {c++} END {print c+0}')
+
+				# FM350-GL USB detection & power state
+				MODEM_USB="offline"
+				MODEM_POWER="unknown"
+				for dev in /sys/bus/usb/devices/*; do
+					[ -r "$dev/idVendor" ] && [ -r "$dev/idProduct" ] || continue
+					vid=$(cat "$dev/idVendor" 2>/dev/null)
+					pid=$(cat "$dev/idProduct" 2>/dev/null)
+					if [ "$vid" = "0e8d" ] && { [ "$pid" = "7126" ] || [ "$pid" = "7127" ]; }; then
+						MODEM_USB="${vid}:${pid}"
+						[ -r "$dev/power/control" ] && MODEM_POWER=$(cat "$dev/power/control" 2>/dev/null)
+						break
+					fi
+				done
+
+				# Detect active 5G/WWAN interface (usb0 / wwan0 / eth1)
+				WWAN_IF=""
+				for cand in usb0 wwan0 wwan0_1 eth1; do
+					if [ -d "/sys/class/net/$cand" ]; then
+						WWAN_IF="$cand"
+						break
+					fi
+				done
+
+				WWAN_STATE="down"
+				WWAN_IPV4=""
+				WWAN_IPV6=""
+				WWAN_RX=0
+				WWAN_TX=0
+				if [ -n "$WWAN_IF" ]; then
+					WWAN_STATE=$(cat "/sys/class/net/$WWAN_IF/operstate" 2>/dev/null)
+					WWAN_RX=$(cat "/sys/class/net/$WWAN_IF/statistics/rx_bytes" 2>/dev/null)
+					WWAN_TX=$(cat "/sys/class/net/$WWAN_IF/statistics/tx_bytes" 2>/dev/null)
+					WWAN_IPV4=$(ip -4 -o addr show dev "$WWAN_IF" scope global 2>/dev/null | awk '{print $4}' | head -n 1)
+					WWAN_IPV6=$(ip -6 -o addr show dev "$WWAN_IF" scope global 2>/dev/null | awk '{print $4}' | head -n 1)
+				fi
+
+				# Online clients count (DHCP leases + reachable/stale ARP on br-lan)
+				CLIENTS=$(ip neigh show dev br-lan 2>/dev/null | awk '$NF ~ /^(REACHABLE|STALE|DELAY)$/ {c++} END {print c+0}')
+
+				# Service running checks
+				chk_proc() {
+					pgrep -f "$1" >/dev/null 2>&1 && echo "true" || echo "false"
+				}
+				SVC_OPENCLASH=$(chk_proc "clash_meta|mihomo|openclash")
+				SVC_LUCKY=$(chk_proc "/usr/bin/lucky|lucky -c")
+				SVC_ZEROTIER=$(chk_proc "zerotier-one")
+				SVC_TAILSCALE=$(chk_proc "tailscaled")
+				SVC_SAMBA=$(chk_proc "smbd")
+				SVC_TTYD=$(chk_proc "ttyd")
+				SVC_MWAN3=$([ -d /var/run/mwan3 ] && echo "true" || echo "false")
+
+				# LED 5G status
+				LED_5G=$(cat /sys/class/leds/blue:5g/brightness 2>/dev/null || echo "0")
+
+				jq -n \
+					--arg temp_c "${TEMP_C:-0}" \
+					--arg load "${LOAD:-0 0 0}" \
+					--argjson uptime "${UPTIME_SEC:-0}" \
+					--argjson mem_total "${MEM_TOTAL:-1}" \
+					--argjson mem_used "${MEM_USED:-0}" \
+					--arg disk_total "${DISK_TOTAL:-0}" \
+					--arg disk_used "${DISK_USED:-0}" \
+					--arg disk_pct "${DISK_PCT:-0%}" \
+					--argjson ext_count "${EXT_COUNT:-0}" \
+					--arg modem_usb "$MODEM_USB" \
+					--arg modem_power "$MODEM_POWER" \
+					--arg wwan_if "${WWAN_IF:-none}" \
+					--arg wwan_state "${WWAN_STATE:-down}" \
+					--arg wwan_ipv4 "${WWAN_IPV4:-}" \
+					--arg wwan_ipv6 "${WWAN_IPV6:-}" \
+					--argjson wwan_rx "${WWAN_RX:-0}" \
+					--argjson wwan_tx "${WWAN_TX:-0}" \
+					--argjson clients "${CLIENTS:-0}" \
+					--argjson svc_openclash "$SVC_OPENCLASH" \
+					--argjson svc_lucky "$SVC_LUCKY" \
+					--argjson svc_zerotier "$SVC_ZEROTIER" \
+					--argjson svc_tailscale "$SVC_TAILSCALE" \
+					--argjson svc_samba "$SVC_SAMBA" \
+					--argjson svc_ttyd "$SVC_TTYD" \
+					--argjson svc_mwan3 "$SVC_MWAN3" \
+					--arg led_5g "${LED_5G:-0}" \
+					'{
+						temp_c: $temp_c,
+						load: $load,
+						uptime: $uptime,
+						mem_total_kb: $mem_total,
+						mem_used_kb: $mem_used,
+						disk_total_mb: $disk_total,
+						disk_used_mb: $disk_used,
+						disk_pct: $disk_pct,
+						ext_storage_count: $ext_count,
+						modem_usb: $modem_usb,
+						modem_power: $modem_power,
+						wwan_if: $wwan_if,
+						wwan_state: $wwan_state,
+						wwan_ipv4: $wwan_ipv4,
+						wwan_ipv6: $wwan_ipv6,
+						wwan_rx_bytes: $wwan_rx,
+						wwan_tx_bytes: $wwan_tx,
+						clients: $clients,
+						led_5g: $led_5g,
+						services: {
+							openclash: $svc_openclash,
+							lucky: $svc_lucky,
+							zerotier: $svc_zerotier,
+							tailscale: $svc_tailscale,
+							samba: $svc_samba,
+							ttyd: $svc_ttyd,
+							mwan3: $svc_mwan3
+						}
+					}'
+				;;
+			reset_modem)
+				OUT=$(/usr/bin/fm350-reset 2>&1)
+				RC=$?
+				jq -n --argjson code "$RC" --arg message "$OUT" '{ code: $code, message: $message }'
+				;;
+		esac
+		;;
+esac

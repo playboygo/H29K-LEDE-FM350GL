@@ -1,0 +1,13 @@
+{
+	"admin/status/h29k": {
+		"title": "H29K 5G 控制台",
+		"order": 0,
+		"action": {
+			"type": "view",
+			"path": "h29k/panel"
+		},
+		"depends": {
+			"acl": [ "luci-app-h29k-panel" ]
+		}
+	}
+}
