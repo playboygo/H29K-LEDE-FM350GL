@@ -313,10 +313,11 @@ return view.extend({
 		var cakeTxt = 'CAKE：直通关闭';
 		if (arMode === 'ul_only') cakeTxt = 'CAKE：下行直通 / 上行 ' + (curUlM > 0 ? curUlM + ' Mbps' : '自适应');
 		else if (arMode === 'both') cakeTxt = 'CAKE：双向 ' + (curDlM > 0 ? curDlM : '-') + ' / ' + (curUlM > 0 ? curUlM : '-') + ' Mbps';
+		if (arMode !== 'off' && !data.autorate_active) cakeTxt = 'CAKE：未生效，请检查接口和队列';
 		setText('h29k-cake-status', cakeTxt);
 		var baseRtt = parseFloat(data.base_rtt_ms) || 0;
 		var deltaRtt = parseFloat(data.delta_rtt_ms) || 0;
-		setText('h29k-rtt-status', baseRtt > 0 ? ('基线 ' + baseRtt.toFixed(1) + 'ms · Δ' + deltaRtt.toFixed(1) + 'ms') : '空闲省流 (0 ping)');
+		setText('h29k-rtt-status', baseRtt > 0 ? ('基线 ' + baseRtt.toFixed(1) + 'ms · Δ' + deltaRtt.toFixed(1) + 'ms') : '等待有效 RTT 样本');
 		setText('h29k-mtu-status', 'MTU ' + ((Number(data.wwan_mtu) > 0) ? data.wwan_mtu : '-'));
 
 		/* RK3528 + FM350-GL dual thermal */
@@ -522,6 +523,8 @@ return view.extend({
 				if (el) el.textContent = val;
 			};
 			if (!res || !res.ok) {
+				self._lastRf = null;
+				['band', 'cell', 'rsrp', 'sinr', 'rsrq'].forEach(function(k) { setText('h29k-rf-' + k, '-'); });
 				setText('h29k-rf-rat', (res && res.error) || '未获取');
 				if (showToast) ui.addNotification(null, E('p', (res && res.error) || '射频读取失败'), 'warning');
 				return;
@@ -848,7 +851,7 @@ return view.extend({
 					E('div', { 'class': 'h29k-cake-strip' }, [
 						E('div', { 'class': 'h29k-cake-pills' }, [
 							E('span', { 'id': 'h29k-cake-status', 'class': 'h29k-tag is-info' }, 'CAKE 检测中'),
-							E('span', { 'id': 'h29k-rtt-status', 'class': 'h29k-tag' }, '空闲省流 (0 ping)'),
+							E('span', { 'id': 'h29k-rtt-status', 'class': 'h29k-tag' }, '等待有效 RTT 样本'),
 							E('span', { 'id': 'h29k-mtu-status', 'class': 'h29k-tag' }, 'MTU -')
 						]),
 						E('button', {
@@ -942,7 +945,7 @@ return view.extend({
 				E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px' }, [
 					E('div', { 'class': 'h29k-rat-group' }, [
 						E('span', { 'style': 'font-size:12px;color:var(--h29k-muted);align-self:center' }, '制式切换：'),
-						E('button', { 'id': 'h29k-rat-btn-sa_only', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: 'sa_only' }, '强制仅 5G SA 可降低延迟并避免NSA绕路；若当地无 SA 覆盖可能会短暂断网，确认切换？'); } }, '仅 5G SA'),
+						E('button', { 'id': 'h29k-rat-btn-sa_only', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: 'sa_only' }, '仅 5G SA 需要当地网络支持，切换可能导致断网，确认切换？'); } }, '仅 5G SA'),
 						E('button', { 'id': 'h29k-rat-btn-4g5g', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: '4g5g' }); } }, '4G+5G 自动'),
 						E('button', { 'id': 'h29k-rat-btn-4g_only', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: '4g_only' }); } }, '仅 4G'),
 						E('button', { 'id': 'h29k-rat-btn-auto', 'type': 'button', 'class': 'h29k-btn is-sm', 'click': function() { self._applyRfAction({ action: 'set_rat', rat: 'auto' }); } }, '全网自动')
@@ -966,14 +969,14 @@ return view.extend({
 										ui.addNotification(null, E('p', '请先勾选至少一个 5G NR 频段。'), 'warning');
 										return;
 									}
-									self._applyRfAction({ action: 'lock_nr_bands', bands: picked.join(',') });
+									self._applyRfAction({ action: 'lock_nr_bands', bands: picked.join(',') }, '限制频段可能导致失联，确认应用所选 NR 频段？');
 								}
 							}, '锁定所选频段'),
 							E('button', {
 								'type': 'button',
 								'class': 'h29k-btn is-sm',
 								'click': function() { self._applyRfAction({ action: 'lock_nr_bands', bands: 'all' }); }
-							}, '恢复全频段')
+							}, '恢复 4G+5G 全频段')
 						])
 					]),
 					E('div', { 'class': 'h29k-band-grid' }, NR_BANDS.map(function(item) {
@@ -992,7 +995,7 @@ return view.extend({
 							'class': 'h29k-btn is-sm is-accent',
 							'click': function() {
 								var rf = self._lastRf || {};
-								if (!rf.pci || !rf.arfcn) {
+								if (!rf.ok || !rf.pci || !rf.arfcn || Date.now() / 1000 - rf.updated_at > 60) {
 									ui.addNotification(null, E('p', '当前没有可用的服务小区信息，请先刷新射频。'), 'warning');
 									return;
 								}
@@ -1179,7 +1182,7 @@ return view.extend({
 							E('label', { 'class': 'h29k-field' }, [ E('span', {}, '最大上行上限 (Mbps)'), E('input', { 'id': 'h29k-cfg-maxul', 'type': 'number', 'min': '10', 'max': '1000' }) ])
 						]),
 						E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px' }, [
-							E('span', { 'style': 'font-size:12px;color:var(--h29k-muted)' }, '注：空闲低流量时守护进程自动休眠（0 ping / 0 tc 调用，零闪存写入），仅在重负载时动态调控 CAKE。'),
+							E('span', { 'style': 'font-size:12px;color:var(--h29k-muted)' }, '低流量时暂停调速探测，保留温控和连接检查。'),
 							E('button', {
 								'id': 'h29k-save-eng-btn',
 								'type': 'button',

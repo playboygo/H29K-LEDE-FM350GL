@@ -48,6 +48,9 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /mnt/workdir
           df -hT
 
+      - name: Test offline 5G regressions
+        run: python3 tests/regression.py
+
       - name: Clone coolsnowwolf/lede
         run: |
           git clone "$REPO_URL" -b "$REPO_BRANCH" "$WORKDIR"
@@ -125,7 +128,7 @@ jobs:
           - **SHA256**：\`$SHA\`
 
           ### 核心亮点
-          - **H29K 5G 智能引擎（\`h29k-5g-guardian\`）**：空闲零开销自适应 CAKE（空闲 0 ping / 0 \`tc\` 调用，负载动态压制 Bufferbloat）、四场景一键切换（电竞低延迟 / 智能均衡 / 狂暴极速 / 夜间静默，联动 CPU 调速器与 \`blue:5g\` / \`red:4g\` 状态灯）、一次性 DF 路径 MTU 自动探测（\`iputils-ping\`）、FCC 自动解锁、RK3528 + FM350-GL 双温控降频保护、三段式无感断网看门狗
+          - **H29K 5G 智能引擎（\`h29k-5g-guardian\`）**：自适应 CAKE（低负载暂停调速探测，保留连接检查）、四场景一键切换（电竞低延迟 / 智能均衡 / 狂暴极速 / 夜间静默，联动 CPU 调速器与 \`blue:5g\` / \`red:4g\` 状态灯）、一次性 DF 路径 MTU 自动探测（\`iputils-ping\`）、FCC 自动解锁、RK3528 + FM350-GL 双温控降频保护、分级断网恢复和射频失联回退
           - **定制 H29K 5G 控制台 & MaoFan v1.3.4 默认主题**：深度适配 FM350-GL（\`rndis_host\`/\`usb0\`）并保留 Argon 备选主题；置顶 5G 驾驶舱支持一键 8 项智能体检、RF/CA/RSRP/SINR/RSRQ 信号面板、NR 频段与 PCI/ARFCN 锁小区、QCI/5QI 与签约 AMBR 查询、双温控遥测、一键软复位 5G 模组与高级引擎调参
           - **DNS 与网络加速**：预置 SmartDNS（纯 C 无 Rust 轻量构建，端口 \`6053\`，预配阿里/腾讯 DNS+DoH、预取与乐观缓存）并与 OpenClash 自动联动；FullCone NAT1 + 默认启用自动 UPnP/NAT-PMP（兼容 5G CGNAT）；WAN \`mtu_fix='1'\` + BBR + \`fq_codel\` + 原生 \`packet_steering='2'\` 多核分流
           - **H29K 底层硬件适配**：ST7789V 屏幕驱动、\`blue:5g\`/\`red:4g\` 指示灯、硬件级 \`fm350-reset\`（USB + \`rfkill-modem\` GPIO）、定向 SMP 绑核 + 4 核 RPS、原厂 \`hinlink,h29k\` 升级兼容，以及 RK3528 MiniLoader 线刷引导支持

@@ -1,0 +1,14 @@
+--- a/modem_dial.sh
++++ b/modem_dial.sh
+@@ -1628,6 +1628,11 @@
+         [ -z "$ipv4_dns2" ] && ipv4_dns2="$public_dns2_ipv4"
+         uci_ipv4=$(uci -q get network.$interface_name.ipaddr)
+     fi
++    # IPv6-only PDP or incomplete CGPADDR: do not install an empty IPv4 route.
++    if [ -z "$ipv4_config" ] || [ "$ipv4_config" = "0.0.0.0" ]; then
++        m_debug "FM350: no IPv4 lease, skipping static IPv4 update"
++        return 0
++    fi
+     uci set network.${interface_name}.proto='static'
+     uci set network.${interface_name}.ipaddr="${ipv4_config}"
+     uci set network.${interface_name}.netmask="${netmask}"

@@ -6,6 +6,13 @@
 LOG_TAG="fm350-reset"
 RESET_DONE=0
 
+. /usr/share/h29k/modem.sh
+# A missing modem can be recovered by GPIO. Ambiguous ownership is unsafe.
+find_fm350_usb >/dev/null
+if [ "$?" = 2 ]; then
+	echo "ERR: multiple FM350-GL devices, reset cancelled"
+	exit 1
+fi
 logger -t "$LOG_TAG" "Starting FM350-GL soft reset..."
 
 for dev in /sys/bus/usb/devices/*; do
@@ -16,9 +23,9 @@ for dev in /sys/bus/usb/devices/*; do
 		devname=$(basename "$dev")
 		if [ -w /sys/bus/usb/drivers/usb/unbind ] && [ -w /sys/bus/usb/drivers/usb/bind ]; then
 			logger -t "$LOG_TAG" "Rebinding USB device $devname ($vid:$pid)"
-			echo "$devname" > /sys/bus/usb/drivers/usb/unbind 2>/dev/null
+			echo "$devname" > /sys/bus/usb/drivers/usb/unbind 2>/dev/null || break
 			sleep 2
-			echo "$devname" > /sys/bus/usb/drivers/usb/bind 2>/dev/null
+			echo "$devname" > /sys/bus/usb/drivers/usb/bind 2>/dev/null || break
 			sleep 1
 			[ -w "$dev/power/control" ] && echo on > "$dev/power/control" 2>/dev/null
 			[ -w "$dev/power/autosuspend_delay_ms" ] && echo -1 > "$dev/power/autosuspend_delay_ms" 2>/dev/null
@@ -34,9 +41,9 @@ if [ "$RESET_DONE" = "0" ]; then
 		name=$(cat "$rf/name" 2>/dev/null)
 		if [ "$name" = "rfkill-modem" ] && [ -w "$rf/state" ]; then
 			logger -t "$LOG_TAG" "Toggling H29K hardware rfkill-modem GPIO"
-			echo 0 > "$rf/state" 2>/dev/null
+			echo 0 > "$rf/state" 2>/dev/null || break
 			sleep 3
-			echo 1 > "$rf/state" 2>/dev/null
+			echo 1 > "$rf/state" 2>/dev/null || break
 			RESET_DONE=1
 			break
 		fi
@@ -49,6 +56,6 @@ if [ "$RESET_DONE" = "1" ]; then
 	exit 0
 else
 	logger -t "$LOG_TAG" "FM350-GL USB device and rfkill-modem not found"
-	echo "ERR: FM350-GL device not found"
+	echo "ERR: FM350-GL reset failed or device not found"
 	exit 1
 fi

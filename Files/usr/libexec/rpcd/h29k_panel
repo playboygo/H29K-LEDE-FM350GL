@@ -5,7 +5,6 @@
 STATE_FILE="/tmp/run/h29k_5g_state.json"
 RF_CACHE_FILE="/tmp/run/h29k_rf_cache.json"
 FCC_DONE_FILE="/tmp/run/h29k_fcc_done"
-AT_LOCK_DIR="/tmp/lock/h29k_at.lock"
 CPUFREQ_DIR="/sys/devices/system/cpu/cpufreq/policy0"
 GUARDIAN="/usr/bin/h29k-5g-guardian"
 MODEM_CTRL="/usr/share/qmodem/modem_ctrl.sh"
@@ -23,91 +22,7 @@ ps_has() {
 	printf '%s\n' "$1" | grep -E "$2" | grep -v grep >/dev/null 2>&1
 }
 
-get_qmodem_section() {
-	uci show qmodem 2>/dev/null | awk -F'[.=]' '/=modem-device$/{print $2; exit}'
-}
-
-get_at_port() {
-	local port
-	port=$(uci show qmodem 2>/dev/null | awk -F= '/\.at_port=/{print $2; exit}' | tr -d "'\"")
-	if [ -n "$port" ] && [ -e "$port" ]; then
-		printf '%s' "$port"
-		return 0
-	fi
-	for p in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1 /dev/ttyUSB0; do
-		if [ -e "$p" ]; then
-			printf '%s' "$p"
-			return 0
-		fi
-	done
-	return 1
-}
-
-get_wwan_if() {
-	local qsec net dev cand
-	qsec=$(get_qmodem_section)
-	if [ -n "$qsec" ]; then
-		net=$(uci -q get "qmodem.$qsec.network" 2>/dev/null)
-		if [ -n "$net" ]; then
-			dev=$(ubus call "network.interface.$net" status 2>/dev/null | jq -r '.l3_device // .device // empty' 2>/dev/null)
-			if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
-				printf '%s' "$dev"
-				return 0
-			fi
-			dev=$(uci -q get "network.$net.device" 2>/dev/null)
-			if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
-				printf '%s' "$dev"
-				return 0
-			fi
-		fi
-	fi
-	for cand in usb0 wwan0 wwan0_1 eth1; do
-		if [ -d "/sys/class/net/$cand" ]; then
-			printf '%s' "$cand"
-			return 0
-		fi
-	done
-	return 1
-}
-
-acquire_at_lock() {
-	local retries=0 now lock_ts age
-	while ! mkdir "$AT_LOCK_DIR" 2>/dev/null; do
-		now=$(date +%s 2>/dev/null || echo 0)
-		if [ -r "$AT_LOCK_DIR/ts" ]; then
-			lock_ts=$(cat "$AT_LOCK_DIR/ts" 2>/dev/null || echo 0)
-			age=$((now - lock_ts))
-			if [ "$age" -gt 15 ]; then
-				rm -rf "$AT_LOCK_DIR" 2>/dev/null
-				continue
-			fi
-		fi
-		retries=$((retries + 1))
-		[ "$retries" -ge 8 ] && return 1
-		sleep 1
-	done
-	date +%s > "$AT_LOCK_DIR/ts" 2>/dev/null
-	echo "$$" > "$AT_LOCK_DIR/pid" 2>/dev/null
-	return 0
-}
-
-release_at_lock() {
-	rm -rf "$AT_LOCK_DIR" 2>/dev/null
-}
-
-run_at_safe() {
-	local cmd="$1" port ubus_flag="" out rc ps_snap
-	command -v tom_modem >/dev/null 2>&1 || return 1
-	port=$(get_at_port) || return 1
-	acquire_at_lock || return 1
-	ps_snap=$(ps w 2>/dev/null || ps 2>/dev/null)
-	ps_has "$ps_snap" "ubus_at_daemon|ubus-at-daemon" && ubus_flag="-u"
-	out=$(tom_modem $ubus_flag -d "$port" -o a -c "$cmd" -t 2 2>/dev/null)
-	rc=$?
-	release_at_lock
-	printf '%s' "$out"
-	return "$rc"
-}
+. /usr/share/h29k/modem.sh
 
 hex_to_dec() {
 	local v
@@ -136,15 +51,92 @@ norm_nr_band_disp() {
 	fi
 }
 
-encode_nr_band_code() {
-	local b
-	b=$(printf '%s' "$1" | tr -d '\r" nNB')
-	is_uint "$b" || return 1
-	if [ "$b" -ge 5000 ]; then
-		printf '%d' "$b"
+band_set() {
+	printf '%s\n' "$1" | tr ',' '\n' | grep -E '^[0-9]+$' | sort -nu
+}
+
+set_bands() {
+	local bands caps lte nr code selected="" b old mode args actual
+	bands=$(printf '%s' "$INPUT" | jq -r '.bands // empty')
+	old=$(read_rf_setting GTACT)
+	mode=${old%%,*}
+	[ -n "$mode" ] || return 1
+	# FM350 GTACT capability groups 6 and 9 contain LTE and NR codes.
+	caps=$(run_at_safe 'AT+GTACT=?' | tr -d ' \r' | grep '^+GTACT:' | head -1)
+	lte=$(printf '%s' "$caps" | awk -F'[()]' '{print $12}')
+	nr=$(printf '%s' "$caps" | awk -F'[()]' '{print $18}')
+	printf '%s\n' "$nr" | grep -Eq '^[0-9]+(,[0-9]+)*$' || return 1
+	if [ "$bands" = all ]; then
+		printf '%s\n' "$lte" | grep -Eq '^[0-9]+(,[0-9]+)*$' || return 1
+		args="17,6,6,$lte,$nr"
 	else
-		printf '50%02d' "$b"
+		printf '%s\n' "$bands" | grep -Eq '^[1-9][0-9]?(,[1-9][0-9]?)*$' || return 1
+		for b in $(band_set "$bands"); do
+			code=$(printf '%s' "$nr" | tr ',' '\n' | awk -v b="$b" '$1==5000+b || $1==500+b {print;exit}')
+			[ -n "$code" ] || { MSG="模组未报告支持 N$b"; return 1; }
+			selected="${selected:+$selected,}$code"
+		done
+		case "$mode" in
+			14) args="14,,,$selected" ;;
+			17|20|10)
+				# Preserve existing non-NR bands and RAT when narrowing NR.
+				local keep
+				keep=$(printf '%s' "$old" | awk -F, '{for(i=4;i<=NF;i++) if($i!="" && $i<500) printf "%s,", $i}')
+				if [ -z "$keep" ]; then
+					[ "$mode" = 17 ] && printf '%s\n' "$lte" | grep -Eq '^[0-9]+(,[0-9]+)*$' || {
+						MSG="请先选择 4G+5G 或 5G SA，再锁定频段"; return 1;
+					}
+					keep="$lte,"
+				fi
+				args="$(printf '%s' "$old" | awk -F, '{print $1 "," ($2==""?6:$2) "," ($3==""?6:$3)}'),$keep$selected" ;;
+			*) MSG="当前制式不支持 NR 锁频"; return 1 ;;
+		esac
 	fi
+	RAW=$(run_at_safe "AT+GTACT=$args") || return 1
+	at_ok "$RAW" || return 1
+	RF_ACCEPTED=1
+	actual=$(read_rf_setting GTACT)
+	if [ "${actual%%,*}" != "${args%%,*}" ] ||
+	   [ "$(band_set "$(echo "$actual" | cut -d, -f4-)")" != "$(band_set "$(echo "$args" | cut -d, -f4-)")" ]; then
+		run_at_safe "AT+GTACT=$old" >/dev/null
+		MSG="频段回读不一致，已尝试恢复原设置，请刷新确认"
+		return 1
+	fi
+	OK=true
+	MSG="频段设置已回读确认"
+}
+
+set_cell() {
+	local request crat pci arfcn band scs reply actual
+	if [ "$ACTION" = unlock_cell ]; then
+		request='{"pci":"","arfcn":""}'
+	else
+		request=$(printf '%s' "$INPUT" | jq -ce '
+			def uint($max): test("^(0|[1-9][0-9]*)$") and (tonumber <= $max);
+			{rat:.cell_rat,pci,arfcn,band:(.band|ltrimstr("N")|ltrimstr("n")),scs,en_boot_hook:"0"}
+			| select(.rat=="0" or .rat=="1")
+			| select(.arfcn|uint(3279165))
+			| if .rat=="1" then select((.pci|uint(1007)) and (.band|uint(260)) and .band!="0" and (.scs|uint(4)))
+			  else select((.pci|uint(503)) and (.arfcn|uint(262143))) | .band="" | .scs="" end
+			| select(.pci!="0" or .arfcn!="0")') || { MSG="小区参数超出范围"; return 1; }
+	fi
+	RAW=$(sh "$MODEM_CTRL" set_neighborcell "$QSEC" "$request") || return 1
+	reply=$(printf '%s' "$RAW" | jq -er '.result.setlockcell') || return 1
+	at_ok "$reply" || return 1
+	RF_ACCEPTED=1
+	actual=$(read_rf_setting GTCELLLOCK)
+	MSG="锁定状态未确认，请刷新射频"
+	if [ "$ACTION" = unlock_cell ]; then
+		[ "${actual%%,*}" = 0 ] || return 1
+		MSG="已确认解除小区锁定"
+	else
+		printf '%s' "$request" | jq -e --arg actual "$actual" '
+			($actual|split(",")) as $a |
+			$a[0:5]==["1",.rat,"0",.arfcn,.pci] and
+			(.rat=="0" or ($a[5]==.scs and ((($a[6]|tonumber)%500)==(.band|tonumber))))' >/dev/null || return 1
+		MSG="已回读确认小区锁定"
+	fi
+	OK=true
 }
 
 parse_modem_temp_c() {
@@ -172,7 +164,7 @@ build_engine_status_json() {
 	watchdog=$(uci -q get h29k.main.watchdog || echo "1")
 	auto_mtu=$(uci -q get h29k.main.auto_mtu || echo "1")
 	custom_mtu=$(uci -q get h29k.main.custom_mtu || echo "0")
-	last_best_mtu=$(uci -q get h29k.main.last_best_mtu || echo "0")
+	last_best_mtu=$(cat /tmp/run/h29k_best_mtu 2>/dev/null || echo 0)
 	stealth_led=$(uci -q get h29k.main.stealth_led || echo "0")
 	dns_accel=$(uci -q get h29k.main.dns_accel || echo "1")
 
@@ -263,17 +255,34 @@ get_rf_info_json() {
 		ci=$(sh "$MODEM_CTRL" cell_info "$qsec" 2>/dev/null || echo "")
 		if printf '%s' "$ci" | jq -e '.modem_info' >/dev/null 2>&1; then
 			rat=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="network_mode") | .value][0] // empty')
-			band=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="Band" and (.class_extra // .extra_info // "" | test("CA") | not)) | .value][0] // [.modem_info[]? | select(.key=="Band") | .value][0] // empty')
-			dl_bw=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="DL Bandwidth") | .value][0] // empty')
-			ul_bw=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="UL Bandwidth") | .value][0] // empty')
-			rsrp=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="RSRP") | .value][0] // empty')
-			rsrq=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="RSRQ") | .value][0] // empty')
-			sinr=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="SINR") | .value][0] // empty')
-			pci=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="Physical Cell ID") | .value][0] // empty')
-			arfcn=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="ARFCN" or .key=="EARFCN") | .value][0] // empty')
-			cell_id=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="Cell ID") | .value][0] // empty')
-			tac=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="TAC") | .value][0] // empty')
-			ca_summary=$(printf '%s' "$ci" | jq -r '[.modem_info[]? | select(.key=="Band" or .key=="CA-NR Band" or .key=="SCC Band" or (.full_name // "" | test("CA|SCC"))) | .value] | map(select(. != null and . != "")) | join(" + ")')
+			# Select one serving cell before looking up any field. EN-DC lists LTE first.
+			local selected
+			selected=$(printf '%s' "$ci" | jq -c '
+				[.modem_info[] | select((.extra_info // .class_extra // "") | startswith("CA") | not)] as $rows |
+				(if any($rows[]; .extra_info=="NR5G-NSA") then "NR5G-NSA"
+				 elif any($rows[]; .extra_info=="NR5G-SA") then "NR5G-SA"
+				 elif any($rows[]; .extra_info=="LTE") then "LTE" else "" end) as $group |
+				[$rows[] | select((.extra_info // "")==$group)] | from_entries + {group:$group}')
+			field() { printf '%s' "$selected" | jq -r --arg k "$1" '.[$k] // empty'; }
+			band=$(field Band)
+			case "$(field group)" in
+				NR*) [ -z "$band" ] || band="N${band#N}" ;;
+				LTE) [ -z "$band" ] || band="B${band#B}" ;;
+			esac
+			dl_bw=$(field 'DL Bandwidth')
+			ul_bw=$(field 'UL Bandwidth')
+			rsrp=$(field RSRP)
+			rsrq=$(field RSRQ)
+			sinr=$(field SINR)
+			pci=$(field 'Physical Cell ID')
+			arfcn=$(field ARFCN)
+			[ -n "$arfcn" ] || arfcn=$(field EARFCN)
+			cell_id=$(field 'Cell ID')
+			tac=$(field TAC)
+			ca_summary=$(printf '%s' "$ci" | jq -r --arg main "$band" '
+				[$main, (.modem_info[] | select(.key=="Band (CA)" or .key=="CA-NR Band" or .key=="SCC Band") |
+				 select(.value!=null and .value!="") |
+				 (if .extra_info=="CA-LTE" then "B" else "N" end) + (.value|tostring|sub("^[NB]";"")))] | join(" + ")')
 		fi
 
 		np=$(sh "$MODEM_CTRL" get_network_prefer "$qsec" 2>/dev/null || echo "")
@@ -313,7 +322,7 @@ get_rf_info_json() {
 			if [ -n "$raw_cc" ]; then
 				rat=$(printf '%s\n' "$raw_cc" | awk '/service/ {print $1; exit}')
 				line=$(printf '%s\n' "$raw_cc" | awk -F',' 'NF>=12 && $1 ~ /^[12]$/ {print; exit}')
-				if [ -n "$line" ]; then
+				if [ -n "$line" ] && [ "$rat" != LTE-NR ]; then
 					tac=$(hex_to_dec "$(printf '%s' "$line" | awk -F',' '{print $5}')")
 					cell_id=$(hex_to_dec "$(printf '%s' "$line" | awk -F',' '{print $6}')")
 					arfcn=$(hex_to_dec "$(printf '%s' "$line" | awk -F',' '{print $7}')")
@@ -402,6 +411,11 @@ get_rf_info_json() {
 		fi
 	fi
 
+	if [ -z "$rat" ] || [ -z "$band" ]; then
+		ok=false
+		[ -n "$err" ] || err="没有有效的服务小区数据"
+	fi
+
 	# Determine friendly RAT preference mode
 	if [ "$pref_5g" = "1" ] && [ "$pref_4g" = "0" ] && [ "$pref_3g" = "0" ]; then
 		rat_mode="sa_only"
@@ -428,6 +442,7 @@ get_rf_info_json() {
 			touch "$FCC_DONE_FILE" 2>/dev/null || true
 		elif printf '%s' "$fcc_raw" | grep -qE '\+GTFCCLOCKMODE:[[:space:]]*1'; then
 			fcc_state="locked"
+			rm -f "$FCC_DONE_FILE"
 		elif [ -f "$FCC_DONE_FILE" ]; then
 			fcc_state="unlocked"
 		fi
@@ -492,7 +507,7 @@ get_rf_info_json() {
 			}
 		}')
 
-	printf '%s\n' "$out_json" > "${RF_CACHE_FILE}.tmp" 2>/dev/null && mv -f "${RF_CACHE_FILE}.tmp" "$RF_CACHE_FILE" 2>/dev/null
+	printf '%s\n' "$out_json" > "${RF_CACHE_FILE}.$$.tmp" 2>/dev/null && mv -f "${RF_CACHE_FILE}.$$.tmp" "$RF_CACHE_FILE" 2>/dev/null
 	printf '%s\n' "$out_json"
 }
 
@@ -619,7 +634,7 @@ EOF
 
 				RT_JSON="{}"
 				[ -r "$STATE_FILE" ] && RT_JSON=$(cat "$STATE_FILE" 2>/dev/null || echo "{}")
-				printf '%s' "$RT_JSON" | jq -e . >/dev/null 2>&1 || RT_JSON="{}"
+				printf '%s' "$RT_JSON" | jq -e '(.updated_at // 0) > now - 120' >/dev/null 2>&1 || RT_JSON="{}"
 				CFG_SCENE=$(uci -q get h29k.main.scene || echo "balanced")
 				CFG_AR_MODE=$(uci -q get h29k.autorate.mode || echo "ul_only")
 
@@ -870,7 +885,7 @@ EOF
 				uci -q get h29k.main >/dev/null 2>&1 || uci -q set h29k.main=engine
 				uci -q get h29k.autorate >/dev/null 2>&1 || uci -q set h29k.autorate=autorate
 
-				uci -q batch <<-EOF
+				if ! uci -q batch <<-EOF
 					set h29k.main.fcc_unlock='${FCC_UNLOCK}'
 					set h29k.main.thermal_guard='${THERMAL_GUARD}'
 					set h29k.main.thermal_limit='${THERMAL_LIMIT}'
@@ -889,25 +904,60 @@ EOF
 					set h29k.autorate.max_delta_ms='${MAX_DELTA_MS}'
 					commit h29k
 				EOF
+				then
+					jq -n '{ok:false,error:"引擎配置保存失败"}'
+					exit 0
+				fi
 
 				if [ -x "$GUARDIAN" ]; then
-					"$GUARDIAN" apply >/dev/null 2>&1 || true
+					"$GUARDIAN" apply >/dev/null 2>&1 || {
+						jq -n '{ok:false,error:"配置已保存，但未能完整应用，请检查 DNS 和 MTU"}'
+						exit 0
+					}
 					if [ -r /tmp/run/h29k_guardian.pid ]; then
 						pid=$(cat /tmp/run/h29k_guardian.pid 2>/dev/null)
 						[ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null || true
 					fi
+				else
+					jq -n '{ok:false,error:"已保存配置，但找不到 Guardian 服务程序"}'
+					exit 0
 				fi
 
-				jq -n '{ ok: true, message: "引擎配置已保存并立即生效" }'
+				jq -n '{ ok: true, message: "配置已保存，队列状态请查看控制台" }'
 				;;
 			set_rf_lock)
 				INPUT=$(cat 2>/dev/null || echo "{}")
 				ACTION=$(printf '%s' "$INPUT" | jq -r '.action // empty' 2>/dev/null)
 				QSEC=$(get_qmodem_section)
 				OK=false
-				MSG="操作失败"
+				MSG="操作失败，请检查模组响应和当前网络制式"
 				RAW=""
 
+				if [ -z "$QSEC" ] || [ ! -x "$MODEM_CTRL" ] || ! get_at_port >/dev/null; then
+					jq -n '{ok:false,error:"无法唯一确认 FM350-GL 与 AT 端口"}'
+					exit 0
+				fi
+				exec 7>"$RF_LOCK"
+				if ! flock -n 7; then
+					jq -n '{ok:false,error:"射频变更进行中，请稍后重试"}'
+					exit 0
+				fi
+				RF_ACCEPTED=0
+				# Keep the previous setting only for changes made from a working link.
+				PREVIOUS=""
+				case "$ACTION" in
+					lock_cell) KEY=GTCELLLOCK ;;
+					set_rat|lock_nr_bands) KEY=GTACT ;;
+					*) KEY="" ;;
+				esac
+				if [ -n "$KEY" ] && wwan_has_global_ip "$(get_wwan_if)"; then
+					PREVIOUS=$(read_rf_setting "$KEY")
+					if [ -z "$PREVIOUS" ]; then
+						jq -n '{ok:false,error:"无法读取原射频设置，已取消变更"}'
+						exit 0
+					fi
+					case "$KEY:$PREVIOUS" in GTCELLLOCK:0,*) PREVIOUS=0 ;; esac
+				fi
 				case "$ACTION" in
 					set_rat)
 						RAT=$(printf '%s' "$INPUT" | jq -r '.rat // empty' 2>/dev/null)
@@ -918,126 +968,21 @@ EOF
 							auto)    PREF_JSON='["3G","4G","5G"]'; AT_VAL="20"; LABEL="全网自动" ;;
 							*) jq -n '{ ok: false, error: "不支持的网络制式" }'; exit 0 ;;
 						esac
-						if [ -n "$QSEC" ] && [ -x "$MODEM_CTRL" ]; then
-							RAW=$(sh "$MODEM_CTRL" set_network_prefer "$QSEC" "$PREF_JSON" 2>/dev/null || true)
-							if printf '%s' "$RAW" | jq -e '.result.success == true' >/dev/null 2>&1 || printf '%s' "$RAW" | grep -qi '"OK"'; then
-								OK=true; MSG="已切换为：${LABEL}（已同步 QModem）"
-							fi
-						fi
-						if [ "$OK" = "false" ]; then
-							RAW=$(run_at_safe "AT+GTACT=$AT_VAL" || true)
-							if printf '%s' "$RAW" | grep -qi "OK"; then
-								OK=true; MSG="已切换为：${LABEL}"
-							else
-								MSG="AT+GTACT=$AT_VAL 失败：$(printf '%s' "$RAW" | tr -d '\r\n')"
-							fi
-						fi
-						;;
-					lock_nr_bands)
-						BANDS=$(printf '%s' "$INPUT" | jq -r '.bands // empty' 2>/dev/null | tr -d ' ')
-						if [ "$BANDS" = "all" ] || [ -z "$BANDS" ]; then
-							if [ -n "$QSEC" ] && [ -x "$MODEM_CTRL" ]; then
-								RAW=$(sh "$MODEM_CTRL" set_network_prefer "$QSEC" '["4G","5G"]' 2>/dev/null || true)
-								if printf '%s' "$RAW" | jq -e '.result.success == true' >/dev/null 2>&1; then
-									OK=true; MSG="已恢复全部 4G+5G 频段"
-								fi
-							fi
-							if [ "$OK" = "false" ]; then
-								RAW=$(run_at_safe "AT+GTACT=17" || true)
-								printf '%s' "$RAW" | grep -qi "OK" && { OK=true; MSG="已恢复全部 4G+5G 频段"; }
-							fi
+						RAW=$(sh "$MODEM_CTRL" set_network_prefer "$QSEC" "$PREF_JSON" 2>/dev/null)
+						printf '%s' "$RAW" | jq -e '.result.success == true' >/dev/null 2>&1 && RF_ACCEPTED=1
+						ACTUAL=$(read_rf_setting GTACT)
+						if [ "$RF_ACCEPTED" = 1 ] && [ "${ACTUAL%%,*}" = "$AT_VAL" ]; then
+							OK=true; MSG="已确认制式：$LABEL"
 						else
-							CLEAN_BANDS=""
-							CODES=""
-							for b in $(printf '%s' "$BANDS" | tr ',' ' '); do
-								is_uint "$b" || continue
-								[ "$b" -ge 1 ] && [ "$b" -le 260 ] || continue
-								CLEAN_BANDS="${CLEAN_BANDS:+${CLEAN_BANDS},}${b}"
-								c=$(encode_nr_band_code "$b") || continue
-								CODES="${CODES:+${CODES},}${c}"
-							done
-							[ -n "$CLEAN_BANDS" ] || { jq -n '{ ok: false, error: "请选择至少一个有效 5G 频段" }'; exit 0; }
-							if [ -n "$QSEC" ] && [ -x "$MODEM_CTRL" ]; then
-								LB_JSON=$(jq -nc --arg lb "$CLEAN_BANDS" '{ band_class: "NR", lock_band: $lb }')
-								RAW=$(sh "$MODEM_CTRL" set_lockband "$QSEC" "$LB_JSON" 2>/dev/null || true)
-								if printf '%s' "$RAW" | grep -qi "OK"; then
-									OK=true; MSG="已锁定 5G 频段：N$(printf '%s' "$CLEAN_BANDS" | sed 's/,/,N/g')（已同步 QModem）"
-								fi
-							fi
-							if [ "$OK" = "false" ]; then
-								RAW=$(run_at_safe "AT+GTACT=14,,,${CODES}" || true)
-								if printf '%s' "$RAW" | grep -qi "OK"; then
-									OK=true; MSG="已锁定 5G 频段：N$(printf '%s' "$CLEAN_BANDS" | sed 's/,/,N/g')"
-								else
-									MSG="频段锁定失败：$(printf '%s' "$RAW" | tr -d '\r\n')"
-								fi
-							fi
+							MSG="制式未确认，请刷新射频"
 						fi
 						;;
-					lock_cell)
-						CRAT=$(printf '%s' "$INPUT" | jq -r '.cell_rat // "1"' 2>/dev/null)
-						ARFCN=$(printf '%s' "$INPUT" | jq -r '.arfcn // empty' 2>/dev/null)
-						PCI=$(printf '%s' "$INPUT" | jq -r '.pci // empty' 2>/dev/null)
-						BAND=$(printf '%s' "$INPUT" | jq -r '.band // empty' 2>/dev/null | tr -d 'nNB ')
-						SCS=$(printf '%s' "$INPUT" | jq -r '.scs // "1"' 2>/dev/null)
-						case "$CRAT" in 0|1) ;; *) CRAT="1" ;; esac
-						case "$SCS" in 0|1|2|3|4) ;; *) SCS="1" ;; esac
-						if ! is_uint "$ARFCN" || ! is_uint "$PCI"; then
-							jq -n '{ ok: false, error: "ARFCN 和 PCI 必须为有效数字" }'
-							exit 0
-						fi
-						if [ "$CRAT" = "1" ] && ! is_uint "$BAND"; then
-							jq -n '{ ok: false, error: "锁 5G 小区时必须填写 NR 频段号（如 78 或 41）" }'
-							exit 0
-						fi
-						if [ -n "$QSEC" ] && [ -x "$MODEM_CTRL" ]; then
-							NC_JSON=$(jq -nc --arg rat "$CRAT" --arg arfcn "$ARFCN" --arg pci "$PCI" --arg band "$BAND" --arg scs "$SCS" \
-								'{ rat: $rat, arfcn: $arfcn, pci: $pci, band: $band, scs: $scs, en_boot_hook: "0" }')
-							RAW=$(sh "$MODEM_CTRL" set_neighborcell "$QSEC" "$NC_JSON" 2>/dev/null || true)
-							if printf '%s' "$RAW" | grep -qi "OK"; then
-								OK=true; MSG="已锁定小区 PCI=${PCI} / ARFCN=${ARFCN}（已同步 QModem）"
-							fi
-						fi
-						if [ "$OK" = "false" ]; then
-							if [ "$CRAT" = "1" ]; then
-								NB=$(encode_nr_band_code "$BAND")
-								RAW=$(run_at_safe "AT+GTCELLLOCK=1,1,0,${ARFCN},${PCI},${SCS},${NB}" || true)
-							else
-								RAW=$(run_at_safe "AT+GTCELLLOCK=1,0,0,${ARFCN},${PCI}" || true)
-							fi
-							if printf '%s' "$RAW" | grep -qi "OK"; then
-								OK=true; MSG="已锁定小区 PCI=${PCI} / ARFCN=${ARFCN}"
-							else
-								MSG="锁小区失败：$(printf '%s' "$RAW" | tr -d '\r\n')"
-							fi
-						fi
-						;;
-					unlock_cell)
-						if [ -n "$QSEC" ] && [ -x "$MODEM_CTRL" ]; then
-							RAW=$(sh "$MODEM_CTRL" set_neighborcell "$QSEC" '{"pci":"","arfcn":""}' 2>/dev/null || true)
-							if printf '%s' "$RAW" | grep -qi "OK"; then
-								OK=true; MSG="已解除基站小区锁定（已同步 QModem）"
-							fi
-						fi
-						if [ "$OK" = "false" ]; then
-							RAW=$(run_at_safe "AT+GTCELLLOCK=0" || true)
-							if printf '%s' "$RAW" | grep -qi "OK"; then
-								OK=true; MSG="已解除基站小区锁定"
-							else
-								MSG="解除小区锁失败：$(printf '%s' "$RAW" | tr -d '\r\n')"
-							fi
-						fi
-						;;
+					lock_nr_bands) set_bands ;;
+					lock_cell|unlock_cell) set_cell ;;
 					unlock_fcc)
 						RAW=$(run_at_safe "AT+GTFCCLOCKMODE=0" || true)
-						if printf '%s' "$RAW" | grep -qi "OK"; then
+						if at_ok "$RAW" && [ "$(read_rf_setting GTFCCLOCKMODE)" = 0 ]; then
 							touch "$FCC_DONE_FILE" 2>/dev/null || true
-							# Only relax modem thermal throttling if current temp < 72C
-							MT=$(parse_modem_temp_c "$(run_at_safe "AT+GTSENRDTEMP=1" || true)")
-							MT_INT=${MT%%.*}
-							if [ -z "$MT_INT" ] || [ "$MT_INT" -lt 72 ] 2>/dev/null; then
-								run_at_safe "AT+GTTHERMAL=0" >/dev/null 2>&1 || true
-							fi
 							OK=true; MSG="已解锁 FM350-GL FCC 发射功率限制"
 						else
 							MSG="解锁 FCC 失败：$(printf '%s' "$RAW" | tr -d '\r\n')"
@@ -1049,11 +994,24 @@ EOF
 						;;
 				esac
 
+				if [ "$RF_ACCEPTED" = 1 ]; then
+					if [ -n "$PREVIOUS" ]; then
+						printf '%s %s %s %s\n' "$(uptime_seconds)" "$QSEC" "$KEY" "$PREVIOUS" > "$RF_PENDING.$$" &&
+							mv "$RF_PENDING.$$" "$RF_PENDING"
+					elif [ "$ACTION" = unlock_cell ] && grep -q " GTCELLLOCK " "$RF_PENDING" 2>/dev/null; then
+						rm -f "$RF_PENDING"
+					fi
+				fi
 				rm -f "$RF_CACHE_FILE" 2>/dev/null || true
 				jq -n --argjson ok "$OK" --arg message "$MSG" --arg raw "$(printf '%s' "$RAW" | tr -d '\r')" \
 					'{ ok: $ok, message: $message, raw: $raw }'
 				;;
 			reset_modem)
+				exec 7>"$RF_LOCK"
+				if ! flock -n 7; then
+					jq -n '{code:1,message:"射频操作进行中，请稍后重试"}'
+					exit 0
+				fi
 				OUT=$(/usr/bin/fm350-reset 2>&1)
 				RC=$?
 				rm -f "$RF_CACHE_FILE" "$FCC_DONE_FILE" 2>/dev/null || true

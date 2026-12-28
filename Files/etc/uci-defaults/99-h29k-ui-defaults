@@ -107,7 +107,7 @@ if [ -f /etc/config/smartdns ]; then
 	uci -q batch <<-EOF
 		set smartdns.@smartdns[0].enabled='1'
 		set smartdns.@smartdns[0].port='6053'
-		set smartdns.@smartdns[0].auto_set_dnsmasq='1'
+		set smartdns.@smartdns[0].auto_set_dnsmasq='0'
 		set smartdns.@smartdns[0].cache_size='8192'
 		set smartdns.@smartdns[0].prefetch_domain='1'
 		set smartdns.@smartdns[0].serve_expired='1'

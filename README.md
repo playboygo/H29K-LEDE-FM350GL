@@ -10,10 +10,13 @@
 - **防断流 / 防休眠与硬软件协同**：热插拔脚本（`Files/etc/hotplug.d/usb/20-fm350gl-optimize`）自动禁用 `0e8d:7126 / 0e8d:7127` USB 自动挂起；硬件级 `fm350-reset`（USB + `rfkill-modem` GPIO 复位）；定向 SMP 中断绑核与 4 核 RPS（`Files/etc/hotplug.d/net/45-fm350gl-rps`）+ 原生 `packet_steering='2'`；`TCP BBR + fq_codel + 16MB 5G 缓冲区` + WAN `mtu_fix='1'`。
 
 ### 2. H29K 5G 智能增强引擎（`h29k-5g-guardian`）
-- **空闲零开销自适应 CAKE SQM**：空闲状态（`rx < 1.5Mbps && tx < 0.5Mbps`）完全零 `ping`、零 `tc` 调用、5s 休眠；高负载时每 2s 动态探测 RTT 抖动并自适应限速（默认 `balanced` 采用 `ul_only` 上行整形，保留满速下行并压制上行 Bufferbloat）。
-- **四场景一键切换**：支持 `电竞低延迟 (gaming)` / `智能均衡 (balanced)` / `狂暴极速 (turbo)` / `夜间静默 (eco)`，联动 RK3528 CPU 调速器（直接管理 `scaling_governor`，避开 `luci-app-cpufreq` 误限频至 1.5GHz 的问题）、CAKE 策略及 `blue:5g` / `red:4g` 指示灯。
-- **一次性自动优化与双重保护**：开机/重连一次性 `AT+GTFCCLOCKMODE=0` FCC 解锁、二分法 DF 路径 MTU 自动探测、RK3528 SoC + FM350-GL 双温控降频保护、三段式无感看门狗（接收计数增长跳过探测 → 软重连 → `CFUN` 重启 → 冷却后硬件复位），全部运行态数据仅写入 `/tmp/run/`（tmpfs 零闪存磨损）。
-- **SmartDNS 与 OpenClash 智能协同**：纯 C 轻量构建 SmartDNS（无 Rust/WebUI 依赖），监听 `6053` 端口并预置阿里/腾讯 DNS+DoH、`prefetch_domain` 与 `serve_expired`；检测 OpenClash 运行时自动让出 `dnsmasq` 上游控制避免端口冲突。
+- **自适应 CAKE** 在上行达到 0.5 Mbps 或下行达到 1.5 Mbps 后测量 RTT。默认 balanced 只整形上行。低负载时保留当前队列，暂停调速探测。看门狗、温控和首次 MTU 探测仍可能产生开销。
+- **场景切换** 支持 gaming 双向整形、balanced 上行整形、turbo 直通、eco 直通并关灯。Guardian 不接管已有的自定义根队列。若已启用独立 SQM，请选择一个控制器。
+- **断网保护** 仅对允许拨号的已识别实例执行恢复。仅 ICMP 失败不会触发复位。持续无地址且 SIM 就绪时逐级重拨和复位。USB 消失后只尝试恢复此前识别的模组。
+- **射频控制** 依赖 QModem 的 USB 实例和 AT 端口，手动设置后回读。在线时模组接受制式、频段或锁小区变更后，Guardian 在 90 秒后的维护周期检查同一拨号实例。若没有地址或模组确认 PDP 已断开，会尝试恢复上一项设置并回读验证。仅保留最近一次在线变更，5 分钟后或重启时失效。请在有本地管理通道时操作。
+- **SmartDNS** 监听 6053，Guardian 检测到 OpenClash 或自定义上游时不主动接管 dnsmasq。关闭加速后若没有其他通用上游，会恢复读取系统 DNS。
+
+运行 `python3 tests/regression.py` 可离线检查主要故障路径，需要 dash、flock 和 jq。可设置 `TEST_SH` 指向 BusyBox ash。测试使用模拟接口和命令，刷机前仍需在目标机验证 AT 回读、网络重连、CAKE 队列和散热。
 
 ### 3. MaoFan v1.3.4 主题与 H29K 5G 控制台
 - **MaoFan v1.3.4 默认主题（保留 Argon 备选）**：专项适配 FM350-GL（`rndis_host` / `usb0`）并内置明/暗色自适应样式。

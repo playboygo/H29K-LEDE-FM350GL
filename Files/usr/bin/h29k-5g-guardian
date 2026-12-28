@@ -6,7 +6,6 @@ STATE_FILE="/tmp/run/h29k_5g_state.json"
 RF_CACHE_FILE="/tmp/run/h29k_rf_cache.json"
 PID_FILE="/tmp/run/h29k_guardian.pid"
 FCC_DONE_FILE="/tmp/run/h29k_fcc_done"
-AT_LOCK_DIR="/tmp/lock/h29k_at.lock"
 CPUFREQ_DIR="/sys/devices/system/cpu/cpufreq/policy0"
 PING_BIN="/usr/bin/ping"
 [ -x "$PING_BIN" ] || PING_BIN="$(command -v ping 2>/dev/null)"
@@ -78,121 +77,10 @@ load_cfg() {
 
 # ---------- Hardware & Network Discovery ----------
 
-find_fm350_usb() {
-	local dev vid pid
-	for dev in /sys/bus/usb/devices/*; do
-		[ -r "$dev/idVendor" ] && [ -r "$dev/idProduct" ] || continue
-		vid=$(cat "$dev/idVendor" 2>/dev/null)
-		pid=$(cat "$dev/idProduct" 2>/dev/null)
-		if [ "$vid" = "0e8d" ] && { [ "$pid" = "7126" ] || [ "$pid" = "7127" ]; }; then
-			printf '%s' "$dev"
-			return 0
-		fi
-	done
-	return 1
-}
-
-get_qmodem_section() {
-	uci show qmodem 2>/dev/null | awk -F'[.=]' '/=modem-device$/{print $2; exit}'
-}
-
-get_at_port() {
-	local port
-	port=$(uci show qmodem 2>/dev/null | awk -F= '/\.at_port=/{print $2; exit}' | tr -d "'\"")
-	if [ -n "$port" ] && [ -e "$port" ]; then
-		printf '%s' "$port"
-		return 0
-	fi
-	for p in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1 /dev/ttyUSB0; do
-		if [ -e "$p" ]; then
-			printf '%s' "$p"
-			return 0
-		fi
-	done
-	return 1
-}
-
-get_wwan_if() {
-	local qsec net dev cand
-	qsec=$(get_qmodem_section)
-	if [ -n "$qsec" ]; then
-		net=$(uci -q get "qmodem.$qsec.network" 2>/dev/null)
-		if [ -n "$net" ]; then
-			dev=$(ubus call "network.interface.$net" status 2>/dev/null | jq -r '.l3_device // .device // empty' 2>/dev/null)
-			if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
-				printf '%s' "$dev"
-				return 0
-			fi
-			dev=$(uci -q get "network.$net.device" 2>/dev/null)
-			if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
-				printf '%s' "$dev"
-				return 0
-			fi
-		fi
-	fi
-	for cand in usb0 wwan0 wwan0_1 eth1; do
-		if [ -d "/sys/class/net/$cand" ]; then
-			printf '%s' "$cand"
-			return 0
-		fi
-	done
-	return 1
-}
-
-wwan_has_global_ip() {
-	local iface="$1"
-	[ -n "$iface" ] || return 1
-	if ip -4 -o addr show dev "$iface" scope global 2>/dev/null | grep -q 'inet '; then
-		return 0
-	fi
-	if ip -6 -o addr show dev "$iface" scope global 2>/dev/null | grep -q 'inet6 '; then
-		return 0
-	fi
-	return 1
-}
+. /usr/share/h29k/modem.sh
 
 ps_has() {
 	(ps w 2>/dev/null || ps 2>/dev/null) | grep -E "$1" | grep -v grep >/dev/null 2>&1
-}
-
-# ---------- AT Port Lock-Safe Execution ----------
-
-acquire_at_lock() {
-	local retries=0 now lock_ts age
-	while ! mkdir "$AT_LOCK_DIR" 2>/dev/null; do
-		now=$(date +%s 2>/dev/null || echo 0)
-		if [ -r "$AT_LOCK_DIR/ts" ]; then
-			lock_ts=$(cat "$AT_LOCK_DIR/ts" 2>/dev/null || echo 0)
-			age=$((now - lock_ts))
-			if [ "$age" -gt 15 ]; then
-				rm -rf "$AT_LOCK_DIR" 2>/dev/null
-				continue
-			fi
-		fi
-		retries=$((retries + 1))
-		[ "$retries" -ge 8 ] && return 1
-		sleep 1
-	done
-	date +%s > "$AT_LOCK_DIR/ts" 2>/dev/null
-	echo "$$" > "$AT_LOCK_DIR/pid" 2>/dev/null
-	return 0
-}
-
-release_at_lock() {
-	rm -rf "$AT_LOCK_DIR" 2>/dev/null
-}
-
-run_at_safe() {
-	local cmd="$1" port ubus_flag="" out rc
-	command -v tom_modem >/dev/null 2>&1 || return 1
-	port=$(get_at_port) || return 1
-	acquire_at_lock || return 1
-	ps_has "ubus_at_daemon|ubus-at-daemon" && ubus_flag="-u"
-	out=$(tom_modem $ubus_flag -d "$port" -o a -c "$cmd" -t 2 2>/dev/null)
-	rc=$?
-	release_at_lock
-	printf '%s' "$out"
-	return "$rc"
 }
 
 # ---------- CPU Governor & Thermal ----------
@@ -331,53 +219,71 @@ ensure_tc_modules() {
 }
 
 teardown_ingress_ifb() {
-	local iface="$1" ifb="ifb4$1"
-	[ -n "$iface" ] || return 0
-	tc qdisc del dev "$iface" ingress 2>/dev/null || true
-	if ip link show "$ifb" >/dev/null 2>&1; then
-		ip link set dev "$ifb" down 2>/dev/null || true
-		ip link delete "$ifb" type ifb 2>/dev/null || true
+	local iface="$1" ifb="ifb4$1" marker="/tmp/run/h29k_ifb_$1"
+	local owner peer current
+	[ -f "$marker" ] || return 0
+	read -r owner peer < "$marker" || return 1
+	current=$(cat "/sys/class/net/$ifb/ifindex" 2>/dev/null)
+	# A replacement IFB may have the same name but a different owner.
+	if [ -n "$current" ] && [ "$peer" != "$current" ]; then
+		rm -f "$marker"
+		return 0
 	fi
+	if [ "$owner" = "$(cat "/sys/class/net/$iface/ifindex" 2>/dev/null)" ] &&
+	   tc qdisc show dev "$iface" | grep -q '^qdisc ingress '; then
+		tc qdisc del dev "$iface" ingress || return 1
+	fi
+	if [ -n "$current" ]; then
+		ip link delete "$ifb" type ifb || return 1
+	fi
+	rm -f "$marker"
 }
 
 teardown_sqm() {
-	local iface="$1"
+	local iface="$1" rc=0
 	[ -n "$iface" ] || iface=$(get_wwan_if) || return 0
-	tc qdisc del dev "$iface" root 2>/dev/null || true
-	teardown_ingress_ifb "$iface"
+	if [ -d "/sys/class/net/$iface" ] && tc qdisc show dev "$iface" | grep -q '^qdisc cake 29a: root'; then
+		tc qdisc del dev "$iface" root handle 29a: 2>/dev/null || rc=1
+	fi
+	teardown_ingress_ifb "$iface" || rc=1
+	return "$rc"
+}
+
+setup_downlink() {
+	local iface="$1" ifb="ifb4$1" marker="/tmp/run/h29k_ifb_$1" idx peer
+	idx=$(cat "/sys/class/net/$iface/ifindex") || return 1
+	peer=$(cat "/sys/class/net/$ifb/ifindex" 2>/dev/null)
+	if [ -z "$peer" ] || [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$idx $peer" ]; then
+		teardown_ingress_ifb "$iface" || return 1
+		tc qdisc show dev "$iface" | grep -Eq 'qdisc (ingress|clsact)' && return 1
+		ip link add name "$ifb" type ifb || return 1
+		if ! tc qdisc add dev "$iface" handle ffff: ingress; then
+			ip link delete "$ifb" type ifb
+			return 1
+		fi
+		if ! peer=$(cat "/sys/class/net/$ifb/ifindex") || ! echo "$idx $peer" > "$marker"; then
+			tc qdisc del dev "$iface" ingress
+			ip link delete "$ifb" type ifb
+			return 1
+		fi
+		ip link set dev "$ifb" up || return 1
+		tc filter add dev "$iface" parent ffff: protocol all prio 10 u32 \
+			match u32 0 0 flowid 1:1 action mirred egress redirect dev "$ifb" || return 1
+	fi
+	tc qdisc replace dev "$ifb" root cake bandwidth "${2}Kbit" rtt 50ms diffserv4 dual-dsthost nat wash ingress split-gso
 }
 
 apply_cake_rates() {
-	local iface="$1" mode="$2" dl_k="$3" ul_k="$4" ifb="ifb4$1"
-	[ -n "$iface" ] && [ -d "/sys/class/net/$iface" ] || return 0
-
-	if [ "$mode" = "off" ]; then
-		teardown_sqm "$iface"
-		return 0
-	fi
-
+	local iface="$1" mode="$2" root
+	[ -d "/sys/class/net/$iface" ] || return 1
+	if [ "$mode" = off ]; then teardown_sqm "$iface"; return; fi
 	ensure_tc_modules
-	# Stop static SQM if running so two qdisc controllers never fight
-	if [ -x /etc/init.d/sqm ] && /etc/init.d/sqm running >/dev/null 2>&1; then
-		/etc/init.d/sqm stop >/dev/null 2>&1 || true
-	fi
-
-	# Egress shaping on 5G WAN interface (low overhead, ack-filter saves 5G uplink)
-	tc qdisc replace dev "$iface" root cake \
-		bandwidth "${ul_k}Kbit" rtt 50ms diffserv4 dual-srchost nat ack-filter split-gso 2>/dev/null || true
-
-	if [ "$mode" = "both" ]; then
-		if ! ip link show "$ifb" >/dev/null 2>&1; then
-			ip link add name "$ifb" type ifb 2>/dev/null || true
-		fi
-		ip link set dev "$ifb" up 2>/dev/null || true
-		if ! tc qdisc show dev "$iface" 2>/dev/null | grep -q "ingress"; then
-			tc qdisc add dev "$iface" handle ffff: ingress 2>/dev/null || true
-			tc filter add dev "$iface" parent ffff: protocol all prio 10 u32 \
-				match u32 0 0 flowid 1:1 action mirred egress redirect dev "$ifb" 2>/dev/null || true
-		fi
-		tc qdisc replace dev "$ifb" root cake \
-			bandwidth "${dl_k}Kbit" rtt 50ms diffserv4 dual-dsthost nat wash ingress split-gso 2>/dev/null || true
+	root=$(tc qdisc show dev "$iface") || return 1
+	# Leave queues configured by SQM or the administrator intact.
+	printf '%s\n' "$root" | awk '$4=="root" && $3!="0:" && !($2=="cake" && $3=="29a:"){exit 1}' || return 1
+	tc qdisc replace dev "$iface" root handle 29a: cake bandwidth "${4}Kbit" rtt 50ms diffserv4 dual-srchost nat ack-filter split-gso || return 1
+	if [ "$mode" = both ]; then
+		setup_downlink "$iface" "$3" || { teardown_sqm "$iface"; return 1; }
 	else
 		teardown_ingress_ifb "$iface"
 	fi
@@ -385,7 +291,28 @@ apply_cake_rates() {
 
 # ---------- SmartDNS + OpenClash Coordination ----------
 
+detach_smartdns() {
+	local servers
+	servers=$(uci -q get dhcp.@dnsmasq[0].server)
+	case " $servers " in *" 127.0.0.1#6053 "*) ;; *) return 0 ;; esac
+	uci -q del_list dhcp.@dnsmasq[0].server='127.0.0.1#6053' || return 1
+	servers=$(uci -q get dhcp.@dnsmasq[0].server)
+	# Domain-specific upstreams alone cannot resolve general queries.
+	if ! printf '%s\n' "$servers" | tr ' ' '\n' | grep -q '^[^/]'; then
+		uci -q set dhcp.@dnsmasq[0].noresolv=0 || return 1
+	fi
+	uci -q commit dhcp && /etc/init.d/dnsmasq reload
+}
+
 apply_dns_and_mss() {
+	# rpcd, procd and periodic checks can request the same change concurrently.
+	{
+		flock -w 5 9 || return 1
+		apply_dns_locked
+	} 9>/tmp/lock/h29k_dns.flock
+}
+
+apply_dns_locked() {
 	# Always ensure WAN firewall zone has MSS clamping enabled
 	if [ -f /etc/config/firewall ]; then
 		local wan_sec
@@ -404,29 +331,30 @@ apply_dns_and_mss() {
 		cur_en=$(uci -q get smartdns.@smartdns[0].enabled 2>/dev/null)
 		cur_auto=$(uci -q get smartdns.@smartdns[0].auto_set_dnsmasq 2>/dev/null)
 		cur_port=$(uci -q get smartdns.@smartdns[0].port 2>/dev/null)
+		local upstream
+		upstream=$(uci -q get dhcp.@dnsmasq[0].server)
+		case "$upstream" in ""|127.0.0.1#6053) ;; *) want_auto=0 ;; esac
+		if [ "$want_auto" = 0 ]; then detach_smartdns || return 1; fi
 		if [ "$cur_en" != "1" ] || [ "$cur_auto" != "$want_auto" ] || [ "$cur_port" != "6053" ]; then
-			uci -q batch <<-EOF
+			if ! uci -q batch <<-EOF
 				set smartdns.@smartdns[0].enabled='1'
 				set smartdns.@smartdns[0].port='6053'
 				set smartdns.@smartdns[0].auto_set_dnsmasq='${want_auto}'
 				commit smartdns
 			EOF
-			[ -x /etc/init.d/smartdns ] && /etc/init.d/smartdns reload >/dev/null 2>&1 || true
-			[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+			then return 1; fi
+			/etc/init.d/smartdns reload >/dev/null 2>&1 || { detach_smartdns; return 1; }
+			/etc/init.d/dnsmasq reload >/dev/null 2>&1 || return 1
 		elif [ -x /etc/init.d/smartdns ] && ! /etc/init.d/smartdns running >/dev/null 2>&1; then
-			/etc/init.d/smartdns start >/dev/null 2>&1 || true
+			/etc/init.d/smartdns start >/dev/null 2>&1 || { detach_smartdns; return 1; }
 		fi
 	else
-		if [ "$(uci -q get smartdns.@smartdns[0].enabled 2>/dev/null)" = "1" ]; then
-			uci -q set smartdns.@smartdns[0].enabled='0'
-			uci -q set smartdns.@smartdns[0].auto_set_dnsmasq='0'
-			uci -q commit smartdns
-			[ -x /etc/init.d/smartdns ] && /etc/init.d/smartdns stop >/dev/null 2>&1 || true
-			if uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -q "127.0.0.1#6053"; then
-				uci -q del_list dhcp.@dnsmasq[0].server='127.0.0.1#6053'
-				uci -q commit dhcp
-				[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
-			fi
+		detach_smartdns || return 1
+		if [ "$(uci -q get smartdns.@smartdns[0].enabled)" = 1 ]; then
+			uci -q set smartdns.@smartdns[0].enabled=0 || return 1
+			uci -q set smartdns.@smartdns[0].auto_set_dnsmasq=0 || return 1
+			uci -q commit smartdns || return 1
+			/etc/init.d/smartdns stop || return 1
 		fi
 	fi
 }
@@ -444,9 +372,14 @@ ping_df_ok() {
 	fi
 }
 
+set_mtu() {
+	[ "$(get_wwan_if)" = "$1" ] && ip link set dev "$1" mtu "$2" &&
+		[ "$(cat "/sys/class/net/$1/mtu")" = "$2" ]
+}
+
 probe_mtu() {
 	load_cfg
-	local iface family="ipv4" host="" lo=1300 hi=1499 mid best=0
+	local iface family="ipv4" host="" lo=1280 hi=1499 mid best=0
 	iface=$(get_wwan_if) || {
 		jq -n '{ ok: false, error: "未检测到 5G 网卡接口" }'
 		return 1
@@ -486,8 +419,8 @@ probe_mtu() {
 	# Fast-path: test full 1500 MTU first
 	if ping_df_ok "$iface" "$family" "$host" 1500; then
 		best=1500
-	elif ping_df_ok "$iface" "$family" "$host" 1300; then
-		best=1300
+	elif ping_df_ok "$iface" "$family" "$host" 1280; then
+		best=1280
 		while [ "$lo" -le "$hi" ]; do
 			mid=$(((lo + hi) / 2))
 			if ping_df_ok "$iface" "$family" "$host" "$mid"; then
@@ -500,9 +433,11 @@ probe_mtu() {
 	fi
 
 	if [ "$best" -ge 1280 ]; then
-		ip link set dev "$iface" mtu "$best" 2>/dev/null || true
-		uci -q set "h29k.main.last_best_mtu=$best"
-		uci -q commit h29k
+		if ! set_mtu "$iface" "$best"; then
+			jq -n '{ok:false,error:"MTU 设置或回读失败"}'
+			return 1
+		fi
+		echo "$best" > /tmp/run/h29k_best_mtu
 		jq -n \
 			--arg iface "$iface" \
 			--arg family "$family" \
@@ -520,8 +455,9 @@ probe_mtu() {
 # ---------- Ping RTT Helper ----------
 
 ping_rtt_tenths() {
-	local iface="$1" host="$2" out ms
-	out=$("$PING_BIN" -4 -I "$iface" -c 1 -W 1 "$host" 2>/dev/null) || return 1
+	local iface="$1" host="$2" out ms family=-4
+	case "$host" in *:*) family=-6 ;; esac
+	out=$("$PING_BIN" "$family" -I "$iface" -c 1 -W 1 "$host" 2>/dev/null) || return 1
 	ms=$(printf '%s\n' "$out" | awk -F'time=' 'NF>1 {split($2,a," "); print a[1]; exit}')
 	[ -n "$ms" ] || return 1
 	awk -v m="$ms" 'BEGIN { printf "%d", m * 10 + 0.5 }'
@@ -575,7 +511,7 @@ write_state_json() {
 			rx_kbps: $rx_kbps,
 			tx_kbps: $tx_kbps,
 			soc_temp_c: $soc_temp_c,
-			modem_temp_c: $modem_t,
+			modem_temp_c: $modem_temp_c,
 			thermal_throttled: $thermal_throttled,
 			fcc_unlocked: $fcc_unlocked,
 			heal_count: $heal_count,
@@ -595,12 +531,13 @@ cmd_apply() {
 		gov="schedutil"
 	fi
 	set_cpu_governor "$gov"
-	[ -n "$iface" ] && apply_cake_rates "$iface" "$AR_MODE" "$BASE_DL" "$BASE_UL"
-	apply_dns_and_mss
+	# The daemon owns queue updates, including reloads.
+	apply_dns_and_mss || return 1
 	if [ -n "$iface" ] && [ "$CUSTOM_MTU" -ge 1280 ]; then
-		ip link set dev "$iface" mtu "$CUSTOM_MTU" 2>/dev/null || true
+		set_mtu "$iface" "$CUSTOM_MTU" || return 1
 	fi
 	sync_leds "$iface"
+	return 0
 }
 
 cmd_set_scene() {
@@ -644,8 +581,8 @@ cmd_set_scene() {
 			jq -n --arg s "$target" '{ ok: false, error: ("不支持的情景模式: " + $s) }'
 			return 1
 			;;
-	esac
-	cmd_apply
+	esac || { jq -n '{ok:false,error:"场景保存失败"}'; return 1; }
+	cmd_apply || { jq -n '{ok:false,error:"配置已保存，但应用失败"}'; return 1; }
 	if [ -r "$PID_FILE" ]; then
 		pid=$(cat "$PID_FILE" 2>/dev/null)
 		[ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null || true
@@ -686,9 +623,11 @@ cmd_health_check() {
 	max_mhz=$((max_khz / 1000))
 	soc_int=${soc_t%%.*}
 	is_uint "$soc_int" || soc_int=0
-	if [ "$soc_int" -ge "$THERMAL_LIMIT" ]; then
+	local modem_int=${modem_t%%.*}
+	is_uint "$modem_int" || modem_int=0
+	if [ "$soc_int" -ge "$THERMAL_LIMIT" ] || [ "$modem_int" -ge "$THERMAL_LIMIT" ]; then
 		add_item "双温控与 CPU 频率" "warn" "SoC ${soc_t}°C / 模组 ${modem_t:-N/A}°C · ${cur_mhz}/${max_mhz}MHz (${gov})" "温度接近阈值，建议改善散热" 10
-	elif [ "$soc_int" -ge $((THERMAL_LIMIT - 8)) ]; then
+	elif [ "$soc_int" -ge $((THERMAL_LIMIT - 8)) ] || [ "$modem_int" -ge $((THERMAL_LIMIT - 8)) ]; then
 		add_item "双温控与 CPU 频率" "warn" "SoC ${soc_t}°C / 模组 ${modem_t:-N/A}°C · ${cur_mhz}/${max_mhz}MHz (${gov})" "温度偏高，可切换智能均衡模式" 5
 	else
 		add_item "双温控与 CPU 频率" "ok" "SoC ${soc_t}°C / 模组 ${modem_t:-N/A}°C · ${cur_mhz}/${max_mhz}MHz (${gov})" "散热与主频状态正常" 0
@@ -728,21 +667,25 @@ cmd_health_check() {
 
 	# 4. Data path connectivity & latency
 	if [ -n "$iface" ] && wwan_has_global_ip "$iface"; then
-		ping_out=$("$PING_BIN" -4 -I "$iface" -c 3 -i 0.2 -W 1 "$PING_HOST1" 2>/dev/null) || true
+		local family=-4 target="$PING_HOST1"
+		if ! ip -4 -o addr show dev "$iface" scope global | grep -q 'inet '; then
+			family=-6 target="2400:3200::1"
+		fi
+		ping_out=$("$PING_BIN" "$family" -I "$iface" -c 3 -i 0.2 -W 1 "$target" 2>/dev/null) || true
 		loss_pct=$(printf '%s\n' "$ping_out" | awk -F',' '/packet loss/ {gsub(/[^0-9]/,"",$3); print $3; exit}')
 		avg_ms=$(printf '%s\n' "$ping_out" | awk -F'/' '/rtt|round-trip/ {print $5; exit}')
 		is_uint "$loss_pct" || loss_pct=100
 		if [ "$loss_pct" = "0" ] && [ -n "$avg_ms" ]; then
 			avg_int=${avg_ms%%.*}
 			if [ "$avg_int" -le 60 ] 2>/dev/null; then
-				add_item "5G 连通性与延迟" "ok" "丢包 0% · 平均延迟 ${avg_ms} ms (${PING_HOST1})" "链路延迟优秀" 0
+				add_item "5G 连通性与延迟" "ok" "丢包 0% · 平均延迟 ${avg_ms} ms (${target})" "链路延迟优秀" 0
 			else
-				add_item "5G 连通性与延迟" "warn" "丢包 0% · 平均延迟 ${avg_ms} ms (${PING_HOST1})" "延迟略高，建议开启电竞模式或锁 5G SA" 5
+				add_item "5G 连通性与延迟" "warn" "丢包 0% · 平均延迟 ${avg_ms} ms (${target})" "延迟略高，建议开启电竞模式或锁 5G SA" 5
 			fi
 		elif [ "$loss_pct" -lt 100 ]; then
 			add_item "5G 连通性与延迟" "warn" "丢包 ${loss_pct}% · 平均延迟 ${avg_ms:-N/A} ms" "出现丢包，建议检查信号或启用三级自愈" 12
 		else
-			add_item "5G 连通性与延迟" "err" "探测 ${PING_HOST1} 100% 丢包" "请检查流量卡套餐或执行软复位" 20
+			add_item "5G 连通性与延迟" "warn" "探测 ${target} 未收到 ICMP 应答" "请先确认网页和 DNS 是否正常，运营商可能限制 ICMP" 5
 		fi
 	else
 		add_item "5G 连通性与延迟" "err" "5G 接口未在线或未获取 IP" "请确认 SIM 卡已插好且 QModem 拨号正常" 25
@@ -762,7 +705,8 @@ cmd_health_check() {
 	# 6. Adaptive CAKE
 	if [ "$AR_MODE" = "off" ]; then
 		add_item "自适应 CAKE 流控" "ok" "已按模式关闭 (${SCENE}) · 零流控开销" "如需压制满载跳 ping 可切到均衡或电竞模式" 0
-	elif [ -n "$iface" ] && tc qdisc show dev "$iface" 2>/dev/null | grep -q "cake"; then
+	elif [ -n "$iface" ] && tc qdisc show dev "$iface" 2>/dev/null | grep -q '^qdisc cake 29a: root' &&
+	     { [ "$AR_MODE" != both ] || tc qdisc show dev "ifb4$iface" 2>/dev/null | grep -q '^qdisc cake '; }; then
 		if [ "$AR_MODE" = "both" ]; then
 			add_item "自适应 CAKE 流控" "ok" "双向动态 CAKE 运行中 (IFB+Egress)" "全方向抗缓冲膨胀已启用" 0
 		else
@@ -811,6 +755,155 @@ cmd_health_check() {
 
 # ---------- Idle-Aware Daemon Loop ----------
 
+link_rtt() {
+	if ip -4 -o addr show dev "$1" scope global | grep -q 'inet '; then
+		ping_rtt_tenths "$1" "$PING_HOST1" || ping_rtt_tenths "$1" "$PING_HOST2"
+	else
+		ping_rtt_tenths "$1" "2400:3200::1" || ping_rtt_tenths "$1" "2402:4e00::"
+	fi
+}
+
+# Uses the daemon's current link sample and recovery counters.
+watchdog_step() {
+	{
+		flock -n 7 || return 0
+		# Never reset on ICMP failure alone.
+		if ! dial_enabled "$known_section"; then
+			fail_count=0
+		elif rollback_locked "$now" "$known_section" "$online" || [ "$WATCHDOG" != 1 ]; then
+			fail_count=0
+		elif [ "$online" = 1 ]; then
+			# An old static IP can survive a lost data session. Require both
+			# missing traffic and a modem-confirmed inactive PDP before redial.
+			if [ "$last_rx_sample" = "$rx_bytes" ] && ! link_rtt "$iface" >/dev/null &&
+			   pdp_inactive "$known_section"; then
+				fail_count=$((fail_count + 1))
+				if [ "$fail_count" = 2 ] || [ $((fail_count % 14)) = 0 ]; then
+					redial_owned "$known_section"
+				fi
+			else
+				fail_count=0
+			fi
+			last_rx_sample="$rx_bytes"
+		elif [ "$missing" -gt 0 ]; then
+			# Only recover a previously identified, enabled modem after a grace period.
+			if [ "$missing" -ge 4 ] && [ "$missing_recovery" = 0 ] &&
+			   { [ "$last_heal_ts" = 0 ] || [ $((now - last_heal_ts)) -ge 600 ]; }; then
+				missing_recovery=1
+				recover_usb
+			fi
+		elif sim_ready; then
+			fail_count=$((fail_count + 1))
+			if [ "$fail_count" = 2 ] || [ $((fail_count % 14)) = 0 ]; then
+				redial_owned "$known_section"
+			elif [ "$fail_count" = 4 ]; then
+				if [ -n "$iface" ] && at_ok "$(run_at_safe 'AT+CFUN=0')"; then
+					sleep 2
+					if at_ok "$(run_at_safe 'AT+CFUN=1')"; then
+						record_heal "射频重新注册"
+					else
+						recover_usb
+					fi
+				fi
+			elif [ "$fail_count" -ge 6 ] && [ -n "$iface" ]; then
+				recover_usb
+			fi
+		else
+			fail_count=0
+		fi
+	} 7>"$RF_LOCK"
+}
+
+# Monitor changes made while connected. Never replay settings on another instance.
+rollback_locked() {
+	local stamp section key old age
+	[ -s "$RF_PENDING" ] || return 1
+	read -r stamp section key old < "$RF_PENDING" || return 1
+	is_uint "$stamp" || return 1
+	case "$key" in GTACT|GTCELLLOCK) ;; *) return 1 ;; esac
+	case "$old" in ''|*[!0-9,]*) return 1 ;; esac
+	age=$(($1 - stamp))
+	if [ "$age" -gt 300 ] || [ "$age" -lt 0 ]; then
+		rm -f "$RF_PENDING"
+		return 1
+	fi
+	[ "$section" = "$2" ] || return 1
+	[ "$age" -ge 90 ] || return 0
+	# Static addressing can outlive a PDP session.
+	if [ "$3" = 1 ] && ! pdp_inactive "$section"; then
+		rm -f "$RF_PENDING"
+		return 1
+	fi
+	local actual=""
+	if at_ok "$(run_at_safe "AT+$key=$old")"; then
+		actual=$(read_rf_setting "$key")
+		case "$key:$old:$actual" in GTCELLLOCK:0:0,*) actual=0 ;; esac
+	fi
+	if [ "$actual" = "$old" ]; then
+		rm -f "$RF_PENDING" "$RF_CACHE_FILE"
+		record_heal "射频变更后无地址，已回读确认恢复 $key"
+	else
+		logger -t h29k-5g-guardian "Failed to restore $key"
+	fi
+	return 0
+}
+
+sim_ready() {
+	local reply
+	reply=$(run_at_safe 'AT+CPIN?') || return 1
+	printf '%s\n' "$reply" | tr -d ' \r' | awk '
+		/ERROR/ {bad=1}
+		$0=="+CPIN:READY" {ready=1}
+		END {exit (!ready || bad)}'
+}
+
+pdp_inactive() {
+	local cid reply
+	cid=$(uci -q get "qmodem.$1.pdp_index")
+	[ -n "$cid" ] || cid=$(uci -q get "qmodem.$1.suggest_pdp_index")
+	is_uint "$cid" || return 1
+	reply=$(run_at_safe 'AT+CGACT?') || return 1
+	printf '%s\n' "$reply" | tr -d ' \r' | awk -v cid="$cid" '
+		/ERROR/ {bad=1}
+		$0=="+CGACT:" cid ",0" {inactive=1}
+		$0=="+CGACT:" cid ",1" {bad=1}
+		END {exit (!inactive || bad)}'
+}
+
+redial_owned() {
+	local net
+	net=$(uci -q get "qmodem.$1.alias")
+	case "$net" in ""|-) net="$1" ;; esac
+	if [ "$(uci -q get "network.$net.modem_config")" = "$1" ] && ifup "$net"; then
+		record_heal "重拨 $net"
+	fi
+}
+
+dial_enabled() {
+	[ -n "$1" ] && [ "$(uci -q get "qmodem.$1.enable_dial")" = 1 ] &&
+		[ "$(uci -q get "qmodem.$1.state")" != disabled ] &&
+		[ "$(uci -q get qmodem.main.enable_dial)" != 0 ]
+}
+
+# Called only by cmd_daemon, which owns the recovery counters.
+record_heal() {
+	heal_count=$((heal_count + 1))
+	last_heal_action="$1 ($(date +%H:%M))"
+	logger -t h29k-5g-guardian "$last_heal_action"
+}
+
+recover_usb() {
+	[ "$last_heal_ts" = 0 ] || [ $((now - last_heal_ts)) -ge 600 ] || return 1
+	last_heal_ts="$now" fail_count=0
+	if /usr/bin/fm350-reset >/dev/null 2>&1; then
+		rm -f "$FCC_DONE_FILE" "$RF_CACHE_FILE"
+		fcc_unlocked=0 fcc_attempted=0 mtu_done=0
+		record_heal "USB/GPIO 复位"
+	else
+		logger -t h29k-5g-guardian "FM350 reset failed"
+	fi
+}
+
 cmd_daemon() {
 	echo "$$" > "$PID_FILE"
 	RELOAD_CFG=0
@@ -819,26 +912,48 @@ cmd_daemon() {
 
 	load_cfg
 	local iface="" cur_dl="$BASE_DL" cur_ul="$BASE_UL" base_rtt_t=0 last_rtt_t=0 delta_rtt_t=0
-	local last_rx=0 last_tx=0 last_ts=0 last_hk=0 last_hk_rx=0
+	local last_rx=0 last_tx=0 last_ts=0 last_hk=0
 	local fail_count=0 heal_count=0 last_heal_ts=0 last_heal_action=""
 	local thermal_throttled=0 fcc_unlocked=0 modem_temp_c="" soc_temp_c="0.0"
-	local active_shaping=0 last_iface=""
+	local active_shaping=0 last_iface="" link_id="" current_id="" online=0
+	local idle_since=0 modem_hot=0 mtu_done=0 retry_at=0 last_clash="" clash=0
+	local known_section="" missing=0 missing_recovery=0 last_rx_sample=""
 	[ -f "$FCC_DONE_FILE" ] && fcc_unlocked=1
 
 	while true; do
 		if [ "$RELOAD_CFG" = "1" ]; then
 			RELOAD_CFG=0
 			load_cfg
-			cur_dl=$(clamp_int "$cur_dl" "$MIN_DL" "$MAX_DL")
-			cur_ul=$(clamp_int "$cur_ul" "$MIN_UL" "$MAX_UL")
-			[ "$AR_MODE" = "off" ] && active_shaping=0
+			cur_dl="$BASE_DL"
+			cur_ul="$BASE_UL"
+			active_shaping=0
+			retry_at=0
+			mtu_done=0
+			base_rtt_t=0
+			[ "$AR_MODE" != off ] || teardown_sqm "$last_iface"
 			last_hk=0
 		fi
 
-		local now rx_bytes=0 tx_bytes=0 rx_kbps=0 tx_kbps=0 dt=0 sleep_sec=5 is_idle=1
-		now=$(date +%s 2>/dev/null || echo 0)
+		local now rx_bytes=0 tx_bytes=0 rx_kbps=0 tx_kbps=0 dt=0 sleep_sec=5
+		now=$(uptime_seconds) || { sleep 5; continue; }
 		iface=$(get_wwan_if) || iface=""
 
+		online=0
+		current_id=""
+		if [ -n "$iface" ]; then
+			current_id="$iface:$(cat "/sys/class/net/$iface/ifindex" 2>/dev/null)"
+			wwan_has_global_ip "$iface" && online=1
+		fi
+		if [ "$current_id:$online" != "$link_id" ]; then
+			if [ -n "$last_iface" ]; then teardown_sqm "$last_iface"; fi
+			[ "${link_id%:*}" = "$current_id" ] || fcc_attempted=0
+			link_id="$current_id:$online"
+			last_ts=0 idle_since=0 active_shaping=0 retry_at=0 mtu_done=0
+			base_rtt_t=0 last_rtt_t=0 delta_rtt_t=0 cur_dl="$BASE_DL" cur_ul="$BASE_UL"
+			fail_count=0
+			last_rx_sample=""
+			last_hk=0
+		fi
 		if [ -n "$iface" ] && [ -r "/sys/class/net/$iface/statistics/rx_bytes" ]; then
 			rx_bytes=$(cat "/sys/class/net/$iface/statistics/rx_bytes" 2>/dev/null || echo 0)
 			tx_bytes=$(cat "/sys/class/net/$iface/statistics/tx_bytes" 2>/dev/null || echo 0)
@@ -858,18 +973,32 @@ cmd_daemon() {
 			last_ts=0
 		fi
 
-		# --- Fast Adaptive CAKE Loop (0 pings when idle) ---
-		if [ "$AR_MODE" != "off" ] && [ -n "$iface" ] && wwan_has_global_ip "$iface"; then
-			if [ "$active_shaping" = "0" ]; then
-				apply_cake_rates "$iface" "$AR_MODE" "$cur_dl" "$cur_ul"
-				active_shaping=1
+		# Adaptive CAKE probes only under load. The watchdog runs separately.
+		if [ "$AR_MODE" != off ] && [ "$online" = 1 ]; then
+			if [ "$active_shaping" = 0 ] && [ "$now" -ge "$retry_at" ]; then
+				if apply_cake_rates "$iface" "$AR_MODE" "$cur_dl" "$cur_ul"; then
+					active_shaping=1
+				else
+					retry_at=$((now + 45))
+					logger -t h29k-5g-guardian "CAKE failed on $iface, retry in 45s"
+				fi
 			fi
-			if [ "$rx_kbps" -ge 1500 ] || [ "$tx_kbps" -ge 500 ]; then
-				is_idle=0
+			if [ "$active_shaping" = 1 ] && { [ "$rx_kbps" -ge 1500 ] || [ "$tx_kbps" -ge 500 ]; }; then
 				sleep_sec=2
+				# Resume at the base rate after a long idle interval, only on successful tc.
+				if [ "$idle_since" -gt 0 ] && [ $((now - idle_since)) -ge 30 ] &&
+				   { [ "$cur_dl" != "$BASE_DL" ] || [ "$cur_ul" != "$BASE_UL" ]; } &&
+				   [ "$active_shaping" = 1 ]; then
+					if apply_cake_rates "$iface" "$AR_MODE" "$BASE_DL" "$BASE_UL"; then
+						cur_dl="$BASE_DL" cur_ul="$BASE_UL"
+					else
+						active_shaping=0 retry_at=$((now + 45))
+					fi
+				fi
+				idle_since=0
 				local rtt_t="" max_d_t=$((MAX_DELTA_MS * 10)) half_d_t=$((MAX_DELTA_MS * 5))
 				local changed=0 new_dl="$cur_dl" new_ul="$cur_ul"
-				if rtt_t=$(ping_rtt_tenths "$iface" "$PING_HOST1") || rtt_t=$(ping_rtt_tenths "$iface" "$PING_HOST2"); then
+				if rtt_t=$(link_rtt "$iface"); then
 					last_rtt_t="$rtt_t"
 					if [ "$base_rtt_t" -eq 0 ] || [ "$rtt_t" -lt "$base_rtt_t" ]; then
 						base_rtt_t="$rtt_t"
@@ -894,52 +1023,46 @@ cmd_daemon() {
 						fi
 					fi
 				else
-					# Ping timed out under active load -> back off 15%
-					new_ul=$(clamp_int $((cur_ul * 85 / 100)) "$MIN_UL" "$MAX_UL")
-					[ "$AR_MODE" = "both" ] && new_dl=$(clamp_int $((cur_dl * 85 / 100)) "$MIN_DL" "$MAX_DL")
-					delta_rtt_t="$max_d_t"
-					changed=1
+					# Missing ICMP is not evidence of congestion.
+					last_rtt_t=0 delta_rtt_t=0
 				fi
 
-				if [ "$changed" = "1" ]; then
-					cur_ul="$new_ul"
-					cur_dl="$new_dl"
-					apply_cake_rates "$iface" "$AR_MODE" "$cur_dl" "$cur_ul"
+				if [ "$active_shaping" = 1 ] && [ "$changed" = 1 ] && { [ "$new_ul" != "$cur_ul" ] || [ "$new_dl" != "$cur_dl" ]; }; then
+					if apply_cake_rates "$iface" "$AR_MODE" "$new_dl" "$new_ul"; then
+						cur_ul="$new_ul" cur_dl="$new_dl"
+					else
+						active_shaping=0 retry_at=$((now + 45))
+					fi
 				fi
 				write_state_json "$iface" "$active_shaping" "$cur_dl" "$cur_ul" "$base_rtt_t" "$last_rtt_t" "$delta_rtt_t" \
 					"$rx_kbps" "$tx_kbps" "$soc_temp_c" "$modem_temp_c" "$thermal_throttled" "$fcc_unlocked" "$heal_count" "$last_heal_action"
-			else
-				# Idle: gently decay rates back toward base in memory, 0 pings, 0 tc calls
-				if [ "$cur_ul" -lt "$BASE_UL" ]; then
-					cur_ul=$((cur_ul + (BASE_UL - cur_ul) / 4 + 1))
-					[ "$cur_ul" -gt "$BASE_UL" ] && cur_ul="$BASE_UL"
-				elif [ "$cur_ul" -gt "$BASE_UL" ]; then
-					cur_ul=$((cur_ul - (cur_ul - BASE_UL) / 4 - 1))
-					[ "$cur_ul" -lt "$BASE_UL" ] && cur_ul="$BASE_UL"
-				fi
-				if [ "$cur_dl" -lt "$BASE_DL" ]; then
-					cur_dl=$((cur_dl + (BASE_DL - cur_dl) / 4 + 1))
-					[ "$cur_dl" -gt "$BASE_DL" ] && cur_dl="$BASE_DL"
-				elif [ "$cur_dl" -gt "$BASE_DL" ]; then
-					cur_dl=$((cur_dl - (cur_dl - BASE_DL) / 4 - 1))
-					[ "$cur_dl" -lt "$BASE_DL" ] && cur_dl="$BASE_DL"
-				fi
+			elif [ "$idle_since" = 0 ]; then
+				idle_since="$now"
 			fi
 		else
 			active_shaping=0
 		fi
 
 		# --- 45-Second Slow Housekeeping Tick ---
-		if [ $((now - last_hk)) -ge 45 ]; then
+		if [ "$last_hk" = 0 ] || [ $((now - last_hk)) -ge 45 ]; then
 			last_hk="$now"
 			soc_temp_c=$(read_soc_temp_c)
 			local soc_int=${soc_temp_c%%.*}
 			is_uint "$soc_int" || soc_int=0
 
+			clash=0
+			ps_has "clash_meta|mihomo|/etc/openclash" && clash=1
+			if [ "$last_clash" != "$clash" ]; then
+				if apply_dns_and_mss; then last_clash="$clash"; else last_clash=""; fi
+			fi
 			if find_fm350_usb >/dev/null 2>&1; then
-				# One-time FCC unlock per boot
-				if [ "$FCC_UNLOCK" = "1" ] && [ ! -f "$FCC_DONE_FILE" ]; then
-					if run_at_safe "AT+GTFCCLOCKMODE=0" | grep -qi "OK"; then
+				missing=0 missing_recovery=0
+				known_section=$(get_qmodem_section)
+				[ -f "$FCC_DONE_FILE" ] || fcc_unlocked=0
+				# One-time setup per USB connection
+				if [ "$FCC_UNLOCK" = 1 ] && [ "$fcc_attempted" = 0 ] && [ -n "$known_section" ] && [ ! -f "$FCC_DONE_FILE" ] && get_at_port >/dev/null; then
+					fcc_attempted=1
+					if at_ok "$(run_at_safe 'AT+GTFCCLOCKMODE=0')" && [ "$(read_rf_setting GTFCCLOCKMODE)" = 0 ]; then
 						touch "$FCC_DONE_FILE"
 						fcc_unlocked=1
 						logger -t h29k-5g-guardian "FM350-GL FCC lock disabled (AT+GTFCCLOCKMODE=0)"
@@ -947,19 +1070,21 @@ cmd_daemon() {
 				fi
 
 				# One-time auto MTU / custom MTU per interface bringup
-				if [ -n "$iface" ] && wwan_has_global_ip "$iface" && [ ! -f "/tmp/run/h29k_mtu_done_$iface" ]; then
+				if [ "$online" = 1 ] && [ "$mtu_done" = 0 ]; then
 					if [ "$CUSTOM_MTU" -ge 1280 ]; then
-						ip link set dev "$iface" mtu "$CUSTOM_MTU" 2>/dev/null || true
-						touch "/tmp/run/h29k_mtu_done_$iface"
-					elif [ "$AUTO_MTU" = "1" ]; then
-						probe_mtu >/dev/null 2>&1 && touch "/tmp/run/h29k_mtu_done_$iface"
+						set_mtu "$iface" "$CUSTOM_MTU" && mtu_done=1
+					elif [ "$AUTO_MTU" = 1 ]; then
+						probe_mtu >/dev/null 2>&1 && mtu_done=1
 					fi
 				fi
-
-				# Modem temp query (non-blocking, skips if AT lock busy)
-				local mt
-				mt=$(read_modem_temp_safe)
-				[ -n "$mt" ] && modem_temp_c="$mt"
+				modem_temp_c=$(read_modem_temp_safe)
+			elif [ "$?" = 2 ]; then
+				# Ambiguous USB ownership is not a missing modem.
+				known_section="" missing=0 modem_temp_c="" fcc_unlocked=0
+			else
+				missing=$((missing + 1))
+				modem_temp_c="" modem_hot=0 fcc_unlocked=0 fcc_attempted=0 mtu_done=0
+				rm -f "$FCC_DONE_FILE" "$RF_CACHE_FILE"
 			fi
 
 			# Dual-thermal hardware protection
@@ -969,71 +1094,36 @@ cmd_daemon() {
 				is_uint "$m_int" || m_int=0
 			fi
 			if [ "$THERMAL_GUARD" = "1" ]; then
+				if [ "$m_int" -ge "$THERMAL_LIMIT" ] && [ "$modem_hot" != 1 ]; then
+					# Latch overtemperature even if the AT request fails.
+					modem_hot=2
+					at_ok "$(run_at_safe "AT+GTTHERMAL=1")" && modem_hot=1
+				elif [ -n "$modem_temp_c" ] && [ "$m_int" -le $((THERMAL_LIMIT - 8)) ]; then
+					modem_hot=0
+				fi
 				if [ "$soc_int" -ge "$THERMAL_LIMIT" ] || [ "$m_int" -ge "$THERMAL_LIMIT" ]; then
 					if [ "$thermal_throttled" = "0" ]; then
 						thermal_throttled=1
 						set_cpu_governor "schedutil"
-						[ "$m_int" -ge "$THERMAL_LIMIT" ] && run_at_safe "AT+GTTHERMAL=1" >/dev/null 2>&1 || true
 						logger -t h29k-5g-guardian "Thermal guard active: SoC=${soc_temp_c}C Modem=${modem_temp_c}C"
 					fi
-				elif [ "$thermal_throttled" = "1" ] && [ "$soc_int" -le $((THERMAL_LIMIT - 8)) ] && [ "$m_int" -le $((THERMAL_LIMIT - 8)) ]; then
+				elif [ "$thermal_throttled" = "1" ] && [ "$modem_hot" = 0 ] && [ "$soc_int" -le $((THERMAL_LIMIT - 8)) ] && [ "$m_int" -le $((THERMAL_LIMIT - 8)) ]; then
 					thermal_throttled=0
 					set_cpu_governor "$(target_gov_for_scene "$SCENE")"
 					logger -t h29k-5g-guardian "Thermal guard cleared: SoC=${soc_temp_c}C Modem=${modem_temp_c}C"
 				fi
+			else
+				thermal_throttled=0
 			fi
 
 			# Physical LED sync (blue:5g / red:4g / stealth)
 			sync_leds "$iface"
 
-			# 3-Stage Non-Disruptive 5G Self-Healing Watchdog
-			if [ "$WATCHDOG" = "1" ] && find_fm350_usb >/dev/null 2>&1; then
-				local rx_grew=0 healthy=0
-				if [ -n "$iface" ] && wwan_has_global_ip "$iface"; then
-					if [ "$last_hk_rx" -gt 0 ] && [ "$rx_bytes" -gt $((last_hk_rx + 2048)) ]; then
-						rx_grew=1
-						healthy=1
-					else
-						if "$PING_BIN" -4 -I "$iface" -c 1 -W 2 "$PING_HOST1" >/dev/null 2>&1 || \
-						   "$PING_BIN" -4 -I "$iface" -c 1 -W 2 "$PING_HOST2" >/dev/null 2>&1 || \
-						   "$PING_BIN" -6 -I "$iface" -c 1 -W 2 "2400:3200::1" >/dev/null 2>&1; then
-							healthy=1
-						fi
-					fi
-				fi
-				last_hk_rx="$rx_bytes"
-
-				if [ "$healthy" = "1" ]; then
-					fail_count=0
-				else
-					fail_count=$((fail_count + 1))
-					if [ "$fail_count" -eq 2 ]; then
-						heal_count=$((heal_count + 1))
-						last_heal_action="Stage1: 重拨 5G 接口 ($(date +%H:%M))"
-						logger -t h29k-5g-guardian "$last_heal_action"
-						local reloaded=0 s
-						for s in $(uci show network 2>/dev/null | awk -F'[.=]' '/(device|ifname)=.*(usb0|wwan0)/{print $2}' | sort -u); do
-							ifup "$s" >/dev/null 2>&1 && reloaded=1
-						done
-						[ "$reloaded" = "0" ] && [ -x /etc/init.d/qmodem_network ] && /etc/init.d/qmodem_network reload >/dev/null 2>&1 || true
-					elif [ "$fail_count" -eq 4 ]; then
-						heal_count=$((heal_count + 1))
-						last_heal_action="Stage2: 射频重注 AT+CFUN=0/1 ($(date +%H:%M))"
-						logger -t h29k-5g-guardian "$last_heal_action"
-						run_at_safe "AT+CFUN=0" >/dev/null 2>&1 || true
-						sleep 2
-						run_at_safe "AT+CFUN=1" >/dev/null 2>&1 || true
-					elif [ "$fail_count" -ge 6 ] && [ $((now - last_heal_ts)) -ge 600 ]; then
-						last_heal_ts="$now"
-						heal_count=$((heal_count + 1))
-						fail_count=0
-						last_heal_action="Stage3: USB/GPIO 软复位 ($(date +%H:%M))"
-						logger -t h29k-5g-guardian "$last_heal_action"
-						/usr/bin/fm350-reset >/dev/null 2>&1 || true
-						rm -f "$FCC_DONE_FILE" "/tmp/run/h29k_mtu_done_$iface" 2>/dev/null
-						fcc_unlocked=0
-					fi
-				fi
+			# AT and MTU probes above may take seconds. Check the link again before recovery.
+			if [ "$online" = 0 ] && wwan_has_global_ip "$iface"; then
+				fail_count=0
+			else
+				watchdog_step
 			fi
 
 			write_state_json "$iface" "$active_shaping" "$cur_dl" "$cur_ul" "$base_rtt_t" "$last_rtt_t" "$delta_rtt_t" \

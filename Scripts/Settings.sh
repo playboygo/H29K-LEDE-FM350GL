@@ -55,6 +55,7 @@ mkdir -p package/base-files/files/etc/config \
          package/base-files/files/usr/share/luci/menu.d \
          package/base-files/files/www/luci-static/resources/view/h29k
 
+install -Dm644 "$REPO_ROOT/Files/usr/share/h29k/modem.sh" package/base-files/files/usr/share/h29k/modem.sh
 cp -f "$REPO_ROOT/Files/etc/config/h29k" package/base-files/files/etc/config/
 cp -f "$REPO_ROOT/Files/etc/init.d/h29k-5g-guardian" package/base-files/files/etc/init.d/
 cp -f "$REPO_ROOT/Files/etc/hotplug.d/usb/20-fm350gl-optimize" package/base-files/files/etc/hotplug.d/usb/
@@ -160,6 +161,10 @@ if [ -f "$ARMV8_MK" ] && ! grep -q "SUPPORTED_DEVICES += hinlink,h29k" "$ARMV8_M
 fi
 
 echo "=== [6/9] 优化 QModem 默认配置与 FM350-GL-00 (F27) UI / TTL 兼容 ==="
+QMODEM_DIR="feeds/qmodem/application/qmodem/files/usr/share/qmodem"
+if ! grep -q "FM350: no IPv4 lease" "$QMODEM_DIR/modem_dial.sh"; then
+	patch --batch --forward -d "$QMODEM_DIR" -p1 < "$REPO_ROOT/Scripts/fm350-ip.patch" || exit 1
+fi
 QMODEM_CFG="feeds/qmodem/application/qmodem/files/etc/config/qmodem"
 if [ -f "$QMODEM_CFG" ]; then
 	sed -i "s/option try_preset_pcie \"1\"/option try_preset_pcie \"0\"/" "$QMODEM_CFG"
