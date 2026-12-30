@@ -1,5 +1,14 @@
 --- a/modem_dial.sh
 +++ b/modem_dial.sh
+@@ -1336,7 +1336,7 @@
+                     # [ "$apn" = "auto" ] || [ -z "$apn" ] && apn="cbnet"
+                     if [ "$pdp_index" = "3" ];then
+                         delay=3
+-                        [ "$apn" = "auto" ] || [ -z "$apn" ] && apn="cbnet"
++                        [ "$apn" = "auto" ] && apn=""
+                         m_debug "Due to a historical issue (https://github.com/FUjr/QModem/issues/179#issuecomment-3968653343), the fm350 pdp_index was incorrectly set to 3, which caused dialing to work but remain unstable. In version 2026.2.27, we have fixed this issue."
+                         m_debug "To avoid unexpectedly removing legacy configuration files, we applied additional handling to ensure consistent behavior with previous versions. However, if you see this message, please manually set the pdp_index to 0. We apologize for any inconvenience caused."
+                     fi
 @@ -1628,6 +1628,11 @@
          [ -z "$ipv4_dns2" ] && ipv4_dns2="$public_dns2_ipv4"
          uci_ipv4=$(uci -q get network.$interface_name.ipaddr)

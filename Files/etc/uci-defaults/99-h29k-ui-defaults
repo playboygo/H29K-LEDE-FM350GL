@@ -156,14 +156,14 @@ if [ -x /etc/init.d/h29k-5g-guardian ]; then
 	/etc/init.d/h29k-5g-guardian enable 2>/dev/null || true
 fi
 
-# 11. Bind H29K physical blue:5g LED (gpio4 RK_PC3) to FM350-GL usb0 netdev link/tx/rx
+# 11. Bind H29K physical blue:5g LED (gpio4 RK_PC3) to FM350-GL netdev link/tx/rx
 if [ -f /etc/config/system ] && ! uci -q get system.led_h29k_5g >/dev/null 2>&1; then
 	uci -q batch <<-EOF
 		set system.led_h29k_5g=led
 		set system.led_h29k_5g.name='5G_WWAN'
 		set system.led_h29k_5g.sysfs='blue:5g'
 		set system.led_h29k_5g.trigger='netdev'
-		set system.led_h29k_5g.dev='usb0'
+		set system.led_h29k_5g.dev='eth1'
 		add_list system.led_h29k_5g.mode='link'
 		add_list system.led_h29k_5g.mode='tx'
 		add_list system.led_h29k_5g.mode='rx'
@@ -171,7 +171,17 @@ if [ -f /etc/config/system ] && ! uci -q get system.led_h29k_5g >/dev/null 2>&1;
 	EOF
 fi
 
-# 8. Preserve H29K-FM350GL firmware branding after 99-default-settings runs
+# 12. Migrate legacy FM350-GL USB RNDIS suggest_pdp_index=0 to 3 (CID 3 carries RNDIS data plane)
+if [ -f /etc/config/qmodem ]; then
+	for sec in $(uci -q show qmodem 2>/dev/null | awk -F'[.=]' '/\.name='\''?fm350/ {print $2}'); do
+		if [ "$(uci -q get qmodem."$sec".suggest_pdp_index)" = "0" ]; then
+			uci -q set qmodem."$sec".suggest_pdp_index='3'
+		fi
+	done
+	uci -q commit qmodem
+fi
+
+# 13. Preserve H29K-FM350GL firmware branding after 99-default-settings runs
 if [ -f /etc/openwrt_release ]; then
 	sed -i "s|^DISTRIB_DESCRIPTION=.*|DISTRIB_DESCRIPTION='LEDE H29K-FM350GL '|" /etc/openwrt_release
 fi

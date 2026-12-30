@@ -140,7 +140,7 @@ done
 
 # Enable NIC hardware offload (checksum / GSO / GRO / TSO) where supported by RK3528 GMAC & USB3
 if command -v ethtool >/dev/null 2>&1; then
-	for nic in eth0 usb0; do
+	for nic in eth0 eth1 usb0; do
 		[ -d "/sys/class/net/$nic" ] || continue
 		ethtool -K "$nic" rx on tx on sg on tso on gso on gro on 2>/dev/null || true
 	done
@@ -165,7 +165,7 @@ if [ -f "$SMP_SCRIPT" ]; then
 	sed -i 's|^\techo "\${core_mask}" > /proc/irq/\${irq}/smp_affinity$|\t[ -n "${irq}" ] \&\& [ -w "/proc/irq/${irq}/smp_affinity" ] \&\& echo "${core_mask}" > "/proc/irq/${irq}/smp_affinity"|' "$SMP_SCRIPT"
 	# Replace or insert per-interface scoped H29K entry so unrelated interfaces never stall hotplug
 	sed -i '/^hinlink,opc-h29k)/,/^\t;;/d' "$SMP_SCRIPT"
-	sed -i '/widora,mangopi-m28c)/i\hinlink,opc-h29k)\n\tcase "$INTERFACE" in\n\t\teth0) set_interface_core 4 "eth0" ;;\n\t\tusb0) set_interface_core 8 "usb0" "xhci-hcd:usb[0-9]+" ;;\n\tesac\n\t;;' "$SMP_SCRIPT"
+	sed -i '/widora,mangopi-m28c)/i\hinlink,opc-h29k)\n\tcase "$INTERFACE" in\n\t\teth0) set_interface_core 4 "eth0" ;;\n\t\tusb0|eth1) set_interface_core 8 "$INTERFACE" "xhci-hcd:usb[0-9]+" ;;\n\tesac\n\t;;' "$SMP_SCRIPT"
 fi
 
 # Add hinlink,h29k to SUPPORTED_DEVICES so sysupgrade from vendor firmware works cleanly
@@ -180,6 +180,19 @@ echo "=== [6/9] 优化 QModem 默认配置与 FM350-GL-00 (F27) UI / TTL 兼容 
 QMODEM_DIR="feeds/qmodem/application/qmodem/files/usr/share/qmodem"
 if ! grep -q "FM350: no IPv4 lease" "$QMODEM_DIR/modem_dial.sh"; then
 	patch --batch --forward -d "$QMODEM_DIR" -p1 < "$REPO_ROOT/Scripts/fm350-ip.patch" || exit 1
+elif grep -q '\[ "\$apn" = "auto" \] || \[ -z "\$apn" \] && apn="cbnet"' "$QMODEM_DIR/modem_dial.sh"; then
+	sed -i 's#\[ "\$apn" = "auto" \] || \[ -z "\$apn" \] && apn="cbnet"#[ "$apn" = "auto" ] \&\& apn=""#' "$QMODEM_DIR/modem_dial.sh"
+fi
+# FM350-GL (F27) in USB RNDIS mode binds data plane to CID 3 (CID 0 stays rx_packets=0)
+MODEM_JSON="$QMODEM_DIR/modem_support.json"
+if [ -f "$MODEM_JSON" ]; then
+	jq '
+		.modem_support.usb |= with_entries(
+			if (.key | test("^(fm350|rw350)")) and .value.platform == "mediatek" and .value.data_interface == "usb" then
+				.value.pdp_index = "3"
+			else . end
+		)
+	' "$MODEM_JSON" > "${MODEM_JSON}.tmp" && mv "${MODEM_JSON}.tmp" "$MODEM_JSON"
 fi
 QMODEM_CFG="feeds/qmodem/application/qmodem/files/etc/config/qmodem"
 if [ -f "$QMODEM_CFG" ]; then

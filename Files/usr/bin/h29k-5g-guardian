@@ -685,7 +685,13 @@ cmd_health_check() {
 		elif [ "$loss_pct" -lt 100 ]; then
 			add_item "5G 连通性与延迟" "warn" "丢包 ${loss_pct}% · 平均延迟 ${avg_ms:-N/A} ms" "出现丢包，建议检查信号或启用三级自愈" 12
 		else
-			add_item "5G 连通性与延迟" "warn" "探测 ${target} 未收到 ICMP 应答" "请先确认网页和 DNS 是否正常，运营商可能限制 ICMP" 5
+			local rx_pkts="1"
+			[ -r "/sys/class/net/$iface/statistics/rx_packets" ] && rx_pkts=$(cat "/sys/class/net/$iface/statistics/rx_packets" 2>/dev/null || echo "1")
+			if [ "$rx_pkts" = "0" ]; then
+				add_item "5G 连通性与延迟" "err" "网卡 ${iface} 收包为 0 (RNDIS 数据面未绑定)" "请确认 QModem 的 PDP 索引为 3（FM350-GL RNDIS 通道）或执行模组重启" 25
+			else
+				add_item "5G 连通性与延迟" "warn" "探测 ${target} 未收到 ICMP 应答" "请先确认网页和 DNS 是否正常，运营商可能限制 ICMP" 5
+			fi
 		fi
 	else
 		add_item "5G 连通性与延迟" "err" "5G 接口未在线或未获取 IP" "请确认 SIM 卡已插好且 QModem 拨号正常" 25
